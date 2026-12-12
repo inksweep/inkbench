@@ -25,7 +25,18 @@ def _scores(bench: str) -> dict[str, dict]:
     d = paths.results() / "scores" / bench
     out = {}
     for f in sorted(d.glob("*.json")) if d.is_dir() else []:
-        out[f.stem] = json.loads(f.read_text())
+        if f.stem.casefold() != paths.EXTERNAL_SCORE_NAME:
+            out[f.stem] = json.loads(f.read_text())
+    # Look up the actual output path. Case-insensitive volumes can retain an
+    # older spelling, while a distinct _EXTERNAL.json may be a legacy reader.
+    external = d / f"{paths.EXTERNAL_SCORE_NAME}.json"
+    if not external.is_file():
+        return out
+    try:
+        scores = json.loads(external.read_text())
+    except FileNotFoundError:
+        return out  # A rescore may have withdrawn the summary since the file check.
+    out[paths.EXTERNAL_SCORE_NAME] = {k: v for k, v in scores.items() if k.startswith("ext:")}
     return out
 
 
@@ -79,12 +90,14 @@ def verdict_counts(rows: Sequence[dict]) -> dict[str, int]:
 def comparisons(reference: str, n_boot: int = 2000, readers: Optional[Sequence[str]] = None,
                 benches: Optional[Sequence[str]] = None) -> list[dict]:
     """Paired block bootstrap of every reader (or ``readers``) against ``reference`` on every protocol."""
+    if reference.casefold() == paths.EXTERNAL_SCORE_NAME:
+        return []
     rows = []
     for name, b in BENCHMARKS.items():
         if benches is not None and name not in benches:
             continue
         sc = _scores(name)
-        candidates = [r for r in sc if not r.startswith("_") and r != reference]
+        candidates = [r for r in sc if r not in (paths.EXTERNAL_SCORE_NAME, reference)]
         if readers is not None:
             candidates = [r for r in candidates if r in readers]
         if reference not in sc:
@@ -131,13 +144,21 @@ def _comparison_lines(comp: Sequence[dict], reference: str, n_boot: int) -> list
     return out
 
 
+def _published_map_line(scores: dict) -> str:
+    return "Published map files scored directly: " + "; ".join(
+        f"{key}: " + ", ".join(f"{tag} {_fmt(value)}" for tag, value in values.items())
+        for key, values in scores.items())
+
+
 def render(reference: str = "readerv3", n_boot: int = 2000) -> str:
     """TABLE.md (returned and written), REPRODUCTION.json and COMPARISONS.json."""
     out = ["# inkbench results", ""]
     for name, b in BENCHMARKS.items():
         sc = _scores(name)
-        readers = [r for r in sc if not r.startswith("_")]
+        readers = [r for r in sc if r != paths.EXTERNAL_SCORE_NAME]
         if not readers:
+            if sc.get("_external"):
+                out += [f"## {name} ({b.kind}): {b.notes}", "", _published_map_line(sc["_external"]), ""]
             continue
         out += [f"## {name} ({b.kind}): {b.notes}", "",
                 "| reader | " + " | ".join(f"{p}{' (primary)' if p == b.primary else ''}" for p in b.protocols)
@@ -152,8 +173,7 @@ def render(reference: str = "readerv3", n_boot: int = 2000) -> str:
             out.append(f"| {r} | " + " | ".join(cells) + f" | {leak_cell(sc[r], b.protocols)} |")
         ext = sc.get("_external")
         if ext:
-            out += ["", "Published map files scored directly: " +
-                    "; ".join(f"{k}: " + ", ".join(f"{t} {_fmt(v)}" for t, v in d.items()) for k, d in ext.items())]
+            out += ["", _published_map_line(ext)]
         out.append("")
     rep = reproduction()
     out += _reproduction_lines(rep)

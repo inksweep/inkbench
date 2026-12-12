@@ -14,6 +14,17 @@ import os
 from pathlib import Path
 from typing import Optional
 
+EXTERNAL_SCORE_NAME = "_external"
+
+
+class ReservedScoreName(ValueError):
+    """A reader would use the file reserved for published maps."""
+
+
+def check_score_name(name: str) -> None:
+    if name.casefold() == EXTERNAL_SCORE_NAME:
+        raise ReservedScoreName(f"{name!r} is reserved for published-map scores. Pick another name.")
+
 
 def root() -> Path:
     return Path(os.environ.get("INKBENCH_ROOT", "inkbench-data"))

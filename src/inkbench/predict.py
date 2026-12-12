@@ -41,6 +41,9 @@ class ReaderRef:
     plugin: str = ""
     checkpoints: tuple[str, ...] = ()
 
+    def __post_init__(self) -> None:
+        paths.check_score_name(self.name)
+
     @staticmethod
     def parse(text: str) -> "ReaderRef":
         if "=" not in text:

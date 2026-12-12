@@ -72,6 +72,7 @@ def parse(text: str) -> tuple[str, list[str]]:
     """``NAME=reader,reader,...`` -> (name, members)."""
     name, sep, rest = text.partition("=")
     members = [m.strip() for m in rest.split(",") if m.strip()]
+    paths.check_score_name(name.strip())
     if not sep or not name or len(members) < 2 or name in members or len(set(members)) != len(members):
         raise ValueError(f"{text!r}: an ensemble is NAME=reader,reader[,...] with two or more distinct members")
     return name.strip(), members
@@ -103,6 +104,8 @@ def combine(maps: Sequence[np.ndarray], min_valid: int = MIN_VALID_PX) -> Option
 
 def build(name: str, members: Sequence[str], bench_names: Optional[Sequence[str]] = None) -> dict[str, int]:
     """Write the ensemble's raw maps for every input (both orientations where the members have them)."""
+    paths.check_score_name(name)
+
     import tifffile
     from inksweep.tiling import depth_tag
 

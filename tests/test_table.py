@@ -1,7 +1,10 @@
 """The table logic on hand-made score files (no data, no inksweep)."""
 import json
+from pathlib import Path
 
-from inkbench import table
+import pytest
+
+from inkbench import score, table
 
 
 def test_leak_cell():
@@ -43,3 +46,79 @@ def test_reproduction_verdicts(tmp_path, monkeypatch):
     text = table.render_reproduction()
     assert "| p0139_blank | auc78_w047 | readerv3 | 0.9298 | 0.9798 | 0.0500 | FAIL |" in text
     assert json.loads((tmp_path / "REPRODUCTION.json").read_text())["counts"] == counts
+
+
+@pytest.mark.parametrize("name", ["_external", "_EXTERNAL"])
+def test_published_map_scores_with_legacy_filename(tmp_path, monkeypatch, name):
+    monkeypatch.setenv("INKBENCH_RESULTS", str(tmp_path))
+    _put(tmp_path, "p1447", "readerv3", "hf_mask", {"w058": 0.9})
+    _put(tmp_path, "p1447", name, "hf_mask", {"w058": 0.5})
+    legacy = tmp_path / "scores/p1447" / f"{name}.json"
+    before = legacy.read_bytes()
+    aliases = legacy.with_name("_external.json").exists()
+    assert "Published map files scored directly" not in table.render(n_boot=10)
+
+    monkeypatch.setattr(score, "available_readers", lambda: [])
+    monkeypatch.setattr(score, "score_external", lambda _: {"ext:predictions/v8in.png": {"w058": 0.8}})
+    score.score_benchmark("p1447")
+    text = table.render(n_boot=10)
+    assert "Published map files scored directly: ext:predictions/v8in.png" in text
+    assert "| _EXTERNAL |" not in text
+    if not aliases:
+        assert legacy.read_bytes() == before
+
+
+def test_published_scores_without_readers(tmp_path, monkeypatch):
+    monkeypatch.setenv("INKBENCH_RESULTS", str(tmp_path))
+    external = tmp_path / "scores/p1447/_external.json"
+    external.parent.mkdir(parents=True)
+    external.write_text(json.dumps({"ext:predictions/v8in.png": {"w058": None, "w060": 1.0}}))
+
+    text = table.render(n_boot=10)
+    assert "## p1447" in text
+    assert "Published map files scored directly: ext:predictions/v8in.png: w058 -, w060 1.000" in text
+    assert "\n| reader |" not in text
+
+
+def test_interrupted_published_score_and_retry(tmp_path, monkeypatch):
+    monkeypatch.setenv("INKBENCH_RESULTS", str(tmp_path))
+    monkeypatch.setattr(score, "available_readers", lambda: [])
+    maps = {"ext:predictions/v8in.png": {"w058": 0.75, "w060": 1.0}}
+    monkeypatch.setattr(score, "score_external", lambda _: maps)
+    score.score_benchmark("p1447")
+    external = tmp_path / "scores/p1447/_external.json"
+    previous = external.read_bytes()
+    maps["ext:predictions/v8in.png"]["w058"] = float("nan")
+    write = Path.write_text
+
+    def fail(path, text, *args, **kwargs):
+        write(path, text[:7], *args, **kwargs)
+        raise OSError("short write")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "write_text", fail)
+        with pytest.raises(OSError, match="short write"):
+            score.score_benchmark("p1447")
+    assert external.read_bytes() == previous
+    assert list(external.parent.iterdir()) == [external]
+
+    score.score_benchmark("p1447")
+    assert json.loads(external.read_text()) == {"ext:predictions/v8in.png": {"w058": None, "w060": 1.0}}
+    maps.clear()
+    score.score_benchmark("p1447")
+    assert not external.exists()
+    maps["ext:predictions/v8in.png"] = {"w058": 0.8}
+    score.score_benchmark("p1447")
+    assert json.loads(external.read_text()) == maps
+
+
+@pytest.mark.parametrize("before", [b'{"hf_mask": {}}', b'{"ext:truncated', b'["ext:not-a-score"]'])
+def test_no_published_maps_preserves_unrelated_files(tmp_path, monkeypatch, before):
+    monkeypatch.setenv("INKBENCH_RESULTS", str(tmp_path))
+    monkeypatch.setattr(score, "available_readers", lambda: [])
+    monkeypatch.setattr(score, "score_external", lambda _: {})
+    legacy = tmp_path / "scores/p1447/_external.json"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_bytes(before)
+    score.score_benchmark("p1447")
+    assert legacy.read_bytes() == before

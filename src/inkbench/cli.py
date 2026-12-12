@@ -19,7 +19,7 @@ import os
 import sys
 from typing import Optional
 
-from . import __version__
+from . import __version__, paths
 
 #: The readers of the published tables (inksweep built-in names).
 READERS = "readerv3,readerv2,d9v4c,dnative,hecate,v8in,v8in_released,ink9_s42,ink9_s43_060k"
@@ -215,7 +215,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     if a.root:
         os.environ["INKBENCH_ROOT"] = a.root
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
-    return int(a.func(a) or 0)
+    try:
+        return int(a.func(a) or 0)
+    except paths.ReservedScoreName as e:
+        raise SystemExit(str(e)) from None
 
 
 if __name__ == "__main__":

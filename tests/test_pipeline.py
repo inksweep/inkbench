@@ -82,6 +82,50 @@ def test_score_ensemble_and_tables(root):
     assert row["verdict"] == "FAIL"                                 # synthetic maps, not the published ones
 
 
+@pytest.mark.parametrize("name", ["_external", "_EXTERNAL"])
+def test_reserved_score_name_stops_ensemble_before_writes(root, name):
+    with pytest.raises(SystemExit, match="reserved for published-map scores"):
+        cli.main(["ensemble", "--bench", "p1447", f"{name}=readerv3,v8in"])
+    assert not ensemble.registry_path().exists()
+    assert not (root / "results/scores").exists()
+    assert not list((root / "results/preds").glob(f"*/*/ink/{name}"))
+
+
+def test_explicit_reserved_reader_stops_whole_score_request(root):
+    with pytest.raises(ValueError, match="reserved for published-map scores"):
+        score.score_benchmark("p1447", ["readerv3", "_EXTERNAL"])
+    assert not (root / "results/scores").exists()
+
+
+def test_predict_rejects_reserved_plugin_before_setup(root, monkeypatch):
+    from inkbench import inputs
+
+    monkeypatch.setattr(inputs, "inputs_for", lambda *_: pytest.fail("prediction setup"))
+    with pytest.raises(SystemExit, match="reserved for published-map scores"):
+        cli.main(["predict", "--bench", "p1447", "--plugin", "_External=plugin.py"])
+
+
+def test_default_scoring_skips_legacy_reserved_maps(root):
+    import shutil
+
+    for folder in ("w058", "w060"):
+        segment = root / "data/PHerc1447" / folder
+        (segment / "predictions").mkdir()
+        shutil.copyfile(segment / "labels/inklabels.png", segment / "predictions/v8in.png")
+        ink = root / "results/preds/PHerc1447" / folder / "ink"
+        shutil.copytree(ink / "readerv3", ink / "_EXTERNAL")
+
+    ensemble.run(["_external2=readerv3,v8in"], ["p1447"])
+    assert set(score.score_benchmark("p1447")) == {"readerv3", "v8in", "_external2"}
+    scores = root / "results/scores/p1447"
+    assert json.loads((scores / "_external.json").read_text()) == {"ext:predictions/v8in.png": {"w058": 1, "w060": 1}}
+    assert "hf_mask" in json.loads((scores / "_external2.json").read_text())
+    text = table.render(n_boot=10)
+    assert "| _external2 |" in text
+    assert "Published map files scored directly: ext:predictions/v8in.png" in text
+    assert "| _external2 |" in table.compare("_external2", "readerv3", 10, ["p1447"])
+
+
 def test_command_line(root, capsys):
     assert cli.main(["benchmarks"]) == 0
     out = capsys.readouterr().out

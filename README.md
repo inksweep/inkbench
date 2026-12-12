@@ -68,6 +68,7 @@ inkbench table                        # TABLE.md, REPRODUCTION.json, COMPARISONS
 `inkbench all` runs the five steps; `node/run_inkbench_eval.sh` does the same on a GPU node after
 `node/setup_inkbench.sh`. To benchmark a reader of your own, write an inksweep plugin and add
 `--plugin mine=reader.py:weights.pt` to `predict` and `score`; `inkbench compare mine readerv3` pairs it with Reader V3.
+The name `_external` (in any case) is reserved for scores from published maps. Other names starting with `_` are fine.
 
 ## The benchmarks
 
