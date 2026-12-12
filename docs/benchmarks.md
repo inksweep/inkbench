@@ -215,6 +215,35 @@ checked; a level counts only with its `GATED.json`), downloads through `.part` f
 what it chose in each segment's `segment.json`: about 24 GB, plus about 5 GB of label-transfer caches written by
 the scorer. The prediction maps of the nine readers, `ink9_s43` and the three ensembles take about 55 GB.
 
+## Sharing prediction maps
+
+When two runs share `INKBENCH_PREDS`, use a distinct name for each ensemble. Rebuild it with its original
+`INKBENCH_RESULTS`. Once the build has finished, a separate results directory can score the maps using the
+reserved ensemble's calibration and member training flags. If a local ensemble has different members, scoring
+stops to protect its scores. Scoring holds a shared lock on each reserved ensemble while it reads the maps
+and writes the scores. When building an ensemble from other ensembles, InkBench holds shared locks on their
+maps too. A rebuild of a member waits until the dependent build finishes. Finish ordinary reader predictions
+before building ensembles, since prediction workers can still write those maps concurrently.
+
+If a rebuild produces some maps but skips others, InkBench retains the skipped TIFFs and marks them with
+a hidden `.skipped` file. Scoring and dependent builds ignore these TIFFs until a successful replacement.
+If it produces no maps, the previous build is unchanged. After an interruption during map publication, rerun
+the same ensemble with all the original inputs before scoring or using it in another ensemble. Keep hidden
+files when moving the prediction directory.
+
+Reservations store the underlying reader names for nested ensembles. A known training overlap in any reader
+counts as `yes`. A cycle in a legacy definition counts as `unknown` unless a known overlap is reachable.
+When migrating older nested ensembles, reserve the inner ensembles first using the original results directory.
+
+InkBench reserves the name before writing the first map, so a prediction worker using another
+results directory cannot replace it. Keep `.ensemble-map-locks` with the predictions and `.ensemble-score-locks`
+with the results. Copying these hidden directories copies the reservations. Use a fresh results directory for an
+independent run. All writers must use this version and a filesystem supporting POSIX advisory locks.
+
+For maps built before reservations were introduced, set `INKBENCH_RESULTS` and `INKBENCH_PREDS` to the original
+pair and run `inkbench reserve-ensemble NAME` for each ensemble before sharing or rebuilding it. Check the paths
+first. The command trusts the selected registry, writes only reservation metadata and can be repeated.
+
 ## Outputs
 
 Under `$INKBENCH_ROOT` (or the folders set by `INKBENCH_DATA`, `INKBENCH_RESULTS`, `INKBENCH_PREDS`,

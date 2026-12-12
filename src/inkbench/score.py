@@ -46,25 +46,27 @@ def reader_spec(name: str, plugins: Optional[dict[str, str]] = None):
     Reader V3's 8-bit storage and calibration, see :mod:`inkbench.ensemble`) or an inksweep built-in."""
     from inksweep.readers import get_reader, load_plugin
 
-    from .ensemble import ensemble_spec, registered
+    from .ensemble import ensemble_spec, scoring_ensemble
 
-    plugins = plugins or {}
-    if name in plugins:
+    # A plugin or built-in with the same name did not produce these maps.
+    if scoring_ensemble(name) is not None:
+        return ensemble_spec(name)
+    if plugins and name in plugins:
         s = load_plugin(plugins[name])
         return s if s.name == name else s.with_options(name=name)
-    if name in registered():
-        return ensemble_spec(name)
     return get_reader(name)
 
 
 def leakage(name: str, sample: str, segment_folder: str) -> str:
     """``trained_on`` of a reader, or of every member of a registered ensemble (:func:`trained_on_any`)."""
-    from .ensemble import registered
+    from .ensemble import scoring_ensemble, training_readers
 
-    members = registered().get(name)
-    if members:
-        return trained_on_any(members, sample, segment_folder)
-    return trained_on(name, sample, segment_folder)
+    record = scoring_ensemble(name)
+    if record is None:
+        return trained_on(name, sample, segment_folder)
+    training = record.get("training") or training_readers(name, record["members"])
+    flag = trained_on_any(training["readers"], sample, segment_folder)
+    return "unknown" if training["cycle"] and flag == "no" else flag
 
 
 def _map(inp: Input, spec, orientation: Optional[str] = None) -> Optional[np.ndarray]:
@@ -416,6 +418,27 @@ def score_external(bench_name: str) -> dict:
 def score_benchmark(bench_name: str, readers: Optional[list[str]] = None, plugins: Optional[dict] = None) -> dict:
     """Score ``readers`` (default: every reader with predictions) on every protocol of ``bench_name``; returns
     {reader: {protocol: benchmark mean}}."""
+    from contextlib import ExitStack
+
+    from .ensemble import _locked, _map_lock
+
+    with ExitStack() as locks:
+        def locked_spec(name, plugins):
+            # The previous reader's scores have been published. Hold only one
+            # map lock at a time, from resolution through score publication.
+            locks.close()
+            directory = _map_lock(name)
+            # Legacy predictions can be mounted read-only without a reservation.
+            if directory.is_dir():
+                locks.enter_context(_locked(directory, shared=True))
+            return reader_spec(name, plugins)
+
+        return _score_benchmark(bench_name, readers, plugins, reader_spec=locked_spec)
+
+
+def _score_benchmark(bench_name: str, readers: Optional[list[str]], plugins: Optional[dict] = None,
+                     *, reader_spec=reader_spec) -> dict:
+    """Ensemble builds already own the exclusive map lock when they call this directly."""
     bench = BENCHMARKS[bench_name]
     plugins = plugins or {}
     out_dir = paths.results() / "scores" / bench_name

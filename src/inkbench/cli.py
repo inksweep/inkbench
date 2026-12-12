@@ -5,6 +5,7 @@
   predict       run readers on every benchmark input (inksweep exact mode, depth 0, one process per GPU)
   score         score readers on every protocol (CPU) and keep the block statistics for the bootstrap
   ensemble      build prediction-averaging ensembles (NAME=reader,reader,...) and score them like readers
+  reserve-ensemble  protect an existing ensemble on a shared prediction volume
   table         TABLE.md: results with 95 % intervals, the reproduction check, paired comparisons
   reproduction  the reproduction check alone (REPRODUCTION.json)
   compare       paired block bootstrap of one reader against another on every protocol
@@ -100,15 +101,26 @@ def cmd_score(a: argparse.Namespace) -> int:
 
 
 def cmd_ensemble(a: argparse.Namespace) -> int:
-    from .ensemble import parse, run
+    from .ensemble import EnsembleNameError, parse, run
 
     specs = a.specs or list(ENSEMBLES)
-    for s in specs:
-        try:
+    try:
+        for s in specs:
             parse(s)
-        except ValueError as e:
-            raise SystemExit(str(e)) from None
-    print(json.dumps(run(specs, _benches(a.bench)), indent=1, default=float))
+        result = run(specs, _benches(a.bench))
+    except EnsembleNameError as e:
+        raise SystemExit(str(e)) from None
+    print(json.dumps(result, indent=1, default=float))
+    return 0
+
+
+def cmd_reserve_ensemble(a: argparse.Namespace) -> int:
+    from .ensemble import EnsembleNameError, reserve_existing
+
+    try:
+        reserve_existing(a.name)
+    except EnsembleNameError as e:
+        raise SystemExit(str(e)) from None
     return 0
 
 
@@ -190,6 +202,9 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("specs", nargs="*", metavar="NAME=READER,READER,...",
                    help="ensembles to build (default: " + " ".join(ENSEMBLES) + ")")
     bench(p)
+    p = add("reserve-ensemble", cmd_reserve_ensemble,
+            "reserve an existing ensemble name before sharing its maps, using the original results and predictions")
+    p.add_argument("name", help="ensemble name in the original ensembles.json")
     p = add("table", cmd_table, "TABLE.md, REPRODUCTION.json and COMPARISONS.json from the scores")
     table_opts(p)
     p = add("reproduction", cmd_reproduction, "the reproduction check of the published numbers")

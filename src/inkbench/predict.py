@@ -26,6 +26,7 @@ from typing import Optional, Sequence
 import numpy as np
 
 from . import paths
+from .ensemble import reader_map_lock
 from .inputs import Input
 from .metrics import to_reference_u8
 
@@ -89,13 +90,37 @@ def _done(inp: Input, spec_name: str, side: str) -> Path:
     return inp.pred_dir / "ink" / spec_name / "raw" / side / f"{depth_tag(DEPTH)}.tif"
 
 
+def _skipped_map_marker(raw_map: Path) -> Path:
+    return raw_map.with_name(f".{raw_map.stem}.skipped")
+
+
 def score_map(inp: Input, spec, orientation: str, render_shape: tuple[int, int]) -> np.ndarray:
     """The reference 8-bit map of ``spec`` on ``inp`` for ``orientation``, on the render grid."""
+    import struct
+    import zlib
+
     import cv2
     import tifffile
 
     side = "reading" if orientation == inp.reading else "blind"
-    raw = tifffile.imread(_done(inp, spec.name, side)).astype(np.float32)
+    path = _done(inp, spec.name, side)
+    if _skipped_map_marker(path).is_file():
+        raise FileNotFoundError(path)
+    try:
+        raw = tifffile.imread(path)
+    except FileNotFoundError:
+        raise  # Missing orientations are optional.
+    except (OSError, RuntimeError, ValueError, IndexError, struct.error, zlib.error) as exc:
+        raise RuntimeError(f"{path}: cannot read raw prediction TIFF: {exc}") from exc
+    if raw.ndim != 2 or not raw.size:
+        raise RuntimeError(f"{path}: expected a 2D raw prediction TIFF, got shape {raw.shape}")
+    if raw.dtype.kind not in "buif":
+        raise RuntimeError(f"{path}: expected real-valued raw prediction samples, got {raw.dtype}")
+    # Check the values that reach quantization, including overflow during conversion.
+    with np.errstate(over="ignore"):
+        raw = raw.astype(np.float32, copy=False)
+    if not np.isfinite(raw).all():
+        raise RuntimeError(f"{path}: raw prediction TIFF contains non-finite samples")
     q = to_reference_u8(raw, spec.reference_storage or "u8_round")
     if q.shape != tuple(render_shape):
         q = cv2.resize(q, (int(render_shape[1]), int(render_shape[0])), interpolation=cv2.INTER_LINEAR)
@@ -146,7 +171,8 @@ def _worker(rank: int, device: str, my_inputs: list, results, readers: Sequence[
         for name, (spec, files) in specs.items():
             t0 = time.time()
             try:
-                recs = sweep.run_reader(spec, files)
+                with reader_map_lock(spec.name):
+                    recs = sweep.run_reader(spec, files)
                 results.put(("ok", dict(input=inp.key, reader=name, maps=len(recs), seconds=round(time.time() - t0, 1),
                                         skipped=[r.skipped for r in recs if r.skipped])))
             except Exception:
@@ -165,6 +191,11 @@ def run(inputs: Sequence[Input], readers: Sequence[ReaderRef], gpus: Sequence[st
     if not todo:
         LOG.info("all predictions present")
         return []
+    # Check every reader before dispatch. Workers recheck under the same
+    # lock because an ensemble can claim a name after planning.
+    for spec in specs:
+        with reader_map_lock(spec.name):
+            pass
     todo.sort(key=lambda i: -_surface_bytes(i))
     n = max(1, min(len(gpus), len(todo)))
     shares = [todo[k::n] for k in range(n)]
