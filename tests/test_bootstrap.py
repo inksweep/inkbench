@@ -54,3 +54,125 @@ def test_save_roundtrip_and_alignment():
     half = B.SegBlocks("auc", {k: v[::2] for k, v in sb.arrays.items()}, {k: v[::2] for k, v in sb.block_ids.items()})
     r = B.paired_bootstrap([sb], [half], n_boot=50)
     assert r["diff"] == pytest.approx(0.0, abs=1e-12)          # aligned to the common blocks before comparing
+
+
+def _hp_summary(counts, correlation):
+    # Zero means, unit variances and a fixed covariance in each block.
+    rows = np.zeros((len(counts), 6))
+    rows[:, [0, 3, 4]] = np.asarray(counts)[:, None]
+    rows[:, 5] = np.asarray(counts) * correlation
+    return B.SegBlocks("hp", {"sums": rows}, {"sums": np.arange(len(counts))})
+
+
+def test_paired_bootstrap_uses_only_segments_scorable_by_both_readers():
+    shared = _hp_summary([600, 600], 0.5)
+    valid = _hp_summary([600, 600], 1.0)
+    insufficient = _hp_summary([600, 399], 1.0)
+
+    result = B.paired_bootstrap([shared, valid], [shared, insufficient], n_boot=200)
+    assert result["stat_a"] == result["stat_b"] == 0.5
+    assert result["diff"] == 0.0
+    assert result["ci95"] == [0.0, 0.0]
+    assert result["n_blocks"] == 2
+    assert result["segment_indices"] == [0]
+
+    no_pair = B.paired_bootstrap([valid], [insufficient], n_boot=200)
+    assert np.isnan(no_pair["diff"])
+    assert no_pair["n_blocks"] == no_pair["n_boot"] == 0
+
+
+def test_paired_bootstrap_discards_draws_that_cannot_score_all_paired_segments():
+    shared = _hp_summary([600, 600], 0.5)
+    dense = _hp_summary([600, 600], 1.0)
+    uneven = _hp_summary([800, 400], 1.0)
+
+    result = B.paired_bootstrap([shared, dense], [shared, uneven], n_boot=200)
+    assert result["stat_a"] == result["stat_b"] == 0.75
+    assert result["ci95"] == [0.0, 0.0]
+    assert 0 < result["n_boot"] < 200
+    assert result["segment_indices"] == [0, 1]
+
+    only_uneven = B.paired_bootstrap([dense], [uneven], n_boot=200)
+    assert 0 < only_uneven["n_boot"] < 200
+    assert only_uneven["ci95"] == [0.0, 0.0]
+
+
+def test_auc_counts_shared_spatial_blocks_once():
+    q, pos, neg = _maps(h=512, w=512)
+    full = B.auc_blocks(q, pos, neg)
+    subset = B.SegBlocks(
+        "auc",
+        {name: rows[:3] for name, rows in full.arrays.items()},
+        {name: ids[:3] for name, ids in full.block_ids.items()},
+    )
+    result = B.paired_bootstrap([full], [subset], n_boot=20)
+    assert result["diff"] == 0
+    assert result["ci95"] == [0.0, 0.0]
+    assert result["n_blocks"] == 3
+
+
+def test_false_alarm_counts_both_independent_strata():
+    q, pos, _ = _maps(h=512, w=512)
+    blank_valid = np.ones(q.shape, dtype=bool)
+    blank_valid[256:] = False
+    blocks = B.fa_blocks(q, pos, q, blank_valid)
+    result = B.paired_bootstrap([blocks], [blocks], n_boot=20)
+    # The two blank blocks share grid IDs with ink blocks on a different segment.
+    assert result["n_blocks"] == 4 + 2
+
+
+@pytest.mark.parametrize("value", [0.0, 0.1])
+@pytest.mark.parametrize("constant_prediction", [True, False])
+def test_hp_constant_input_is_unscorable(value, constant_prediction):
+    varying = np.tile([-1.0, 1.0], (64, 32))
+    constant = np.full_like(varying, value)
+    mask = np.ones(varying.shape, dtype=bool)
+    pred, key = (constant, varying) if constant_prediction else (varying, constant)
+    blocks = B.hp_blocks(pred, key, mask, block=32)
+    assert np.isnan(blocks.stat())
+    assert np.isnan(blocks.stat({"sums": np.array([0, 1, 1, 2])}))
+
+
+def test_hp_small_but_nonconstant_maps_keep_their_correlation():
+    varying = np.tile([-1e-10, 1e-10], (64, 32))
+    mask = np.ones(varying.shape, dtype=bool)
+    blocks = B.hp_blocks(varying, -varying, mask, block=32)
+    assert blocks.stat() == pytest.approx(-1.0)
+
+
+def test_hp_bootstrap_drops_constant_draws():
+    pred = np.repeat([[0.0, 1.0]], 32, axis=0).repeat(32, axis=1)
+    mask = np.ones(pred.shape, dtype=bool)
+    blocks = B.hp_blocks(pred, pred, mask, block=32)
+    result = B.paired_bootstrap([blocks], [blocks], n_boot=100, seed=0)
+    assert result["stat_a"] == 1.0
+    assert result["ci95"] == [0.0, 0.0]
+    assert 0 < result["n_boot"] < 100
+
+
+def test_single_reader_interval_uses_fixed_segment_support():
+    stable = np.tile([-1.0, 1.0], (32, 32))
+    fragile = np.zeros_like(stable)
+    fragile[:, 32:] = 1
+    mask = np.ones_like(stable, dtype=bool)
+    segments = [
+        B.hp_blocks(stable, stable, mask, block=32),
+        B.hp_blocks(fragile, -fragile, mask, block=32),
+    ]
+    assert B.bootstrap_ci(segments, n_boot=100) == [0.0, 0.0]
+
+    unscorable = B.hp_blocks(np.full_like(stable, 0.1), stable, mask, block=32)
+    assert B.bootstrap_ci([*segments, unscorable], n_boot=100) == [0.0, 0.0]
+    assert np.isnan(B.bootstrap_ci([unscorable], n_boot=100)).all()
+    assert np.isnan(B.bootstrap_ci(segments, n_boot=0)).all()
+
+
+@pytest.mark.parametrize("copies", [1, 16, 256, 4096])
+def test_repeating_identical_hp_blocks_preserves_nonzero_variance(copies):
+    # All blocks are balanced pairs of 1 +/- 2**-17. Binary moments are exact.
+    n = 65536
+    square = n * (1.0 + 2.0**-34)
+    rows = np.tile([n, n, n, square, square, square], (copies, 1))
+    blocks = B.SegBlocks("hp", {"sums": rows}, {"sums": np.arange(copies)})
+    assert blocks.stat() == pytest.approx(1.0)
+    assert blocks.stat({"sums": np.ones(copies)}) == pytest.approx(1.0)

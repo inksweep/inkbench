@@ -4,6 +4,72 @@ import json
 from inkbench import table
 
 
+def test_comparisons_report_only_jointly_scorable_segments(tmp_path, monkeypatch):
+    import numpy as np
+
+    from inkbench.bootstrap import auc_blocks
+
+    monkeypatch.setenv("INKBENCH_RESULTS", str(tmp_path))
+    archive = tmp_path / "blocks" / "p1447"
+    archive.mkdir(parents=True)
+    pixels = np.tile(np.arange(32, dtype=np.uint8), (32, 1))
+    pos = pixels >= 16
+    good = auc_blocks(pixels, pos, ~pos)
+    no_negatives = auc_blocks(pixels, np.ones_like(pos), np.zeros_like(pos))
+    for reader, first, second in (
+        ("reference", no_negatives, good),
+        ("candidate", good, good),
+        ("unpaired", good, no_negatives),
+    ):
+        _put(tmp_path, "p1447", reader, "hf_mask", {"w058": 1.0, "w060": 1.0})
+        np.savez(
+            archive / f"{reader}.npz",
+            **first.save_dict("hf_mask|w058"),
+            **second.save_dict("hf_mask|w060"),
+        )
+
+    rows = table.comparisons("reference", n_boot=10, benches=["p1447"])
+    candidate, unpaired = rows
+    assert candidate["reader"] == "candidate" and candidate["segments"] == ["w060"]
+    assert candidate["diff"] == 0.0
+    assert unpaired["reader"] == "unpaired" and unpaired["segments"] == []
+    assert unpaired["n_boot"] == unpaired["n_blocks"] == 0
+    assert np.isnan(unpaired["diff"])
+
+
+def test_comparison_report_drops_constant_pearson_segments_and_draws(tmp_path, monkeypatch):
+    import numpy as np
+
+    from inkbench.bootstrap import hp_blocks
+
+    monkeypatch.setenv("INKBENCH_RESULTS", str(tmp_path))
+    archive = tmp_path / "blocks" / "hp8"
+    archive.mkdir(parents=True)
+    key = np.zeros((32, 64))
+    key[:, 32:] = 1.0
+    mask = np.ones_like(key, dtype=bool)
+    for reader, prediction in (("reference", -key), ("candidate", key)):
+        _put(tmp_path, "hp8", reader, "hp_exact", {"varied": 1.0, "constant": 0.0})
+        varied = hp_blocks(prediction, key, mask, block=32)
+        constant = hp_blocks(np.full_like(key, 0.1), key, mask, block=32)
+        np.savez(
+            archive / f"{reader}.npz",
+            **varied.save_dict("hp_exact|varied"),
+            **constant.save_dict("hp_exact|constant"),
+        )
+
+    def reject_constant(token):
+        raise ValueError(f"invalid JSON constant {token}")
+
+    table.render("reference", n_boot=100)
+    rows = json.loads((tmp_path / "COMPARISONS.json").read_text(), parse_constant=reject_constant)
+    row, = rows
+    assert row["segments"] == ["varied"]
+    assert row["n_blocks"] == 2
+    assert 0 < row["n_boot"] < 100
+    assert row["stat_a"] == 1.0 and row["stat_b"] == -1.0
+    assert row["ci95"] == [2.0, 2.0]
+
 def test_leak_cell():
     s = {"a": {"trained_on": {"w00": "unknown", "ag896": "yes", "ag405": "no"}}}
     assert table.leak_cell(s, ["a"]) == "ag896,w00?"

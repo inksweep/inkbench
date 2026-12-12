@@ -75,7 +75,8 @@ def test_score_ensemble_and_tables(root):
     assert {(c["reader"], c["protocol"]) for c in comp} == {
         (r, p) for r in ("ens_test", "v8in") for p in ("hf_mask", "hf_mask_edge200")}
     v8 = next(c for c in comp if c["reader"] == "v8in" and c["protocol"] == "hf_mask")
-    assert v8["primary"] and v8["diff"] < 0 and v8["ci95"][1] < 0 and v8["n_boot"] == 50
+    assert v8["primary"] and v8["diff"] < 0 and v8["ci95"][1] < 0
+    assert v8["n_boot"] == 49  # one draw cannot score both segments
     rep = json.loads((root / "results" / "REPRODUCTION.json").read_text())
     assert rep["counts"]["missing"] == 43                           # only readerv3's edge-200 row has scores
     row = next(r for r in rep["rows"] if r["protocol"] == "hf_mask_edge200" and r["reader"] == "readerv3")

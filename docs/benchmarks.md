@@ -157,11 +157,16 @@ segment is a stratum; the benchmark statistic is the mean over segments of the s
 block statistics (an AUC's ink and no-ink histograms are drawn from the same blocks). Intervals are the 2.5 and 97.5
 percentiles: 500 draws for one reader's interval in the tables, 2000 for the paired comparisons, seed 0.
 
-Paired comparisons give both readers the same draws on their common blocks: the difference with its interval, the
-share of draws ≤ 0, and the minimum detectable effect (2.8 × the bootstrap SD: 80 % power at the 5 % level). A reader
-is "significantly better" when the interval excludes 0 in the better direction. Comparison values are block
-statistics and can differ in the third decimal from the table means, which use every pixel (or the published
-subsample).
+Each table cell starts with the protocol score, which uses every eligible pixel or the published subsample.
+In `0.640 (block mean 1.000 [1.000, 1.000])`, the interval belongs to the mean of the segment scores computed
+from eligible blocks. A small edge block can contribute to the protocol score but miss the block cutoff.
+`[-, -]` means no interval is available.
+
+Paired comparisons use the same draws on common blocks and keep only segments both readers can score.
+For both single-reader and paired intervals, a draw counts only if it scores every selected segment.
+Paired results include the difference with its interval, the share of draws ≤ 0, and the minimum detectable
+effect (2.8 × the bootstrap SD for 80 % power at the 5 % level). A reader is "significantly better" when
+the interval excludes 0 in the better direction.
 
 ## Transcribed scoring rules
 

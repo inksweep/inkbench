@@ -12,7 +12,7 @@ from typing import Optional, Sequence
 import numpy as np
 
 from . import paths
-from .bootstrap import bootstrap_ci, paired_bootstrap
+from .bootstrap import benchmark_stat, bootstrap_ci, paired_bootstrap
 from .catalog import BENCHMARKS
 from .published import PUBLISHED, verdict
 from .score import load_blocks
@@ -101,9 +101,10 @@ def comparisons(reference: str, n_boot: int = 2000, readers: Optional[Sequence[s
                 a = [s for t, s in rb if t in common]
                 bb = [s for t, s in ref_blocks if t in common]
                 res = paired_bootstrap(a, bb, n_boot=n_boot)
+                segments = [common[i] for i in res.pop("segment_indices")]
                 hib = HIGHER_IS_BETTER.get(proto, True)
                 better = (res["ci95"][0] > 0) if hib else (res["ci95"][1] < 0)
-                rows.append(dict(benchmark=name, protocol=proto, reader=r, reference=reference, segments=common,
+                rows.append(dict(benchmark=name, protocol=proto, reader=r, reference=reference, segments=segments,
                                  primary=proto == b.primary, higher_is_better=hib,
                                  significant_better=bool(better), **res))
     return rows
@@ -146,8 +147,12 @@ def render(reference: str = "readerv3", n_boot: int = 2000) -> str:
             cells = []
             for p in b.protocols:
                 m = sc[r].get(p, {}).get("mean")
-                ci = bootstrap_ci([s for _, s in load_blocks(name, r, p)], n_boot=min(n_boot, 500)) \
-                    if m is not None else [None, None]
+                segments = [s for _, s in load_blocks(name, r, p)] if m is not None else []
+                ci = bootstrap_ci(segments, n_boot=min(n_boot, 500))
+                if np.isfinite(ci).all():
+                    cells.append(f"{_fmt(m)} (block mean {_fmt(benchmark_stat(segments))} "
+                                 f"[{_fmt(ci[0])}, {_fmt(ci[1])}])")
+                    continue
                 cells.append(f"{_fmt(m)} [{_fmt(ci[0])}, {_fmt(ci[1])}]" if m is not None else "-")
             out.append(f"| {r} | " + " | ".join(cells) + f" | {leak_cell(sc[r], b.protocols)} |")
         ext = sc.get("_external")

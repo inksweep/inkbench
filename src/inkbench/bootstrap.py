@@ -48,9 +48,17 @@ class SegBlocks:
             n, sa, sb, saa, sbb, sab = tot("sums")
             if n < 1000:
                 return float("nan")
-            cov = sab / n - (sa / n) * (sb / n)
-            va, vb = saa / n - (sa / n) ** 2, sbb / n - (sb / n) ** 2
-            return float(cov / np.sqrt(max(va * vb, 1e-30)))
+            mean_a, mean_b = sa / n, sb / n
+            second_a, second_b = saa / n, sbb / n
+            var_a, var_b = second_a - mean_a**2, second_b - mean_b**2
+            # The archive sums pixels within blocks, then reduces the block summaries.
+            # A repeated block does not require re-summing all of its pixels.
+            rows = self.arrays["sums"]
+            rounding = (rows[:, 0].max() + len(rows)) * np.finfo(np.float64).eps
+            if var_a <= rounding * second_a or var_b <= rounding * second_b:
+                return float("nan")
+            cov = sab / n - mean_a * mean_b
+            return float(cov / (np.sqrt(var_a) * np.sqrt(var_b)))
         raise ValueError(self.kind)
 
     def save_dict(self, prefix: str) -> dict[str, np.ndarray]:
@@ -138,7 +146,7 @@ def hp_blocks(hp_pred: np.ndarray, hp_key: np.ndarray, mask: np.ndarray, block: 
 
 def benchmark_stat(segs: Sequence[SegBlocks]) -> float:
     vals = [s.stat() for s in segs]
-    vals = [v for v in vals if v == v]
+    vals = [v for v in vals if np.isfinite(v)]
     return float(np.mean(vals)) if vals else float("nan")
 
 
@@ -156,41 +164,55 @@ def _align(a: SegBlocks, b: SegBlocks) -> tuple[SegBlocks, SegBlocks]:
 
 def paired_bootstrap(segs_a: Sequence[SegBlocks], segs_b: Sequence[SegBlocks], n_boot: int = 2000,
                      seed: int = 0) -> dict:
-    """stat(A) - stat(B) with a paired, segment-stratified block bootstrap. Returns a JSON-ready dict."""
+    """Compare readers on jointly scorable segments, using the same segments in every retained draw.
+
+    segment_indices identifies those segments in the input lists. With no such segments,
+    the point estimates and interval are undefined and both counts are zero.
+    """
     if len(segs_a) != len(segs_b):
         raise ValueError("both readers need the same segments")
-    pairs = [_align(a, b) for a, b in zip(segs_a, segs_b)]
-    sa = benchmark_stat([p[0] for p in pairs])
-    sb = benchmark_stat([p[1] for p in pairs])
+    pairs = []
+    segment_indices = []
+    stats_a, stats_b = [], []
+    for index, (a, b) in enumerate(zip(segs_a, segs_b)):
+        a, b = _align(a, b)
+        sa, sb = a.stat(), b.stat()
+        if np.isfinite(sa) and np.isfinite(sb):
+            pairs.append((a, b))
+            segment_indices.append(index)
+            stats_a.append(sa)
+            stats_b.append(sb)
+    sa = float(np.mean(stats_a)) if pairs else float("nan")
+    sb = float(np.mean(stats_b)) if pairs else float("nan")
     rng = np.random.default_rng(seed)
-    diffs = np.empty(n_boot)
-    n_blocks = 0
-    for name_counts in [{k: len(v) for k, v in p[0].arrays.items()} for p in pairs]:
-        n_blocks += sum(name_counts.values())
-    for i in range(n_boot):
+    diffs = np.empty(n_boot if pairs else 0)
+    n_blocks = sum(len(a.arrays[group[0]]) for a, _ in pairs for group in a.strata())
+    for i in range(len(diffs)):
         va, vb = [], []
         for a, b in pairs:
             w = draw_weights(a, rng)                      # the same blocks for both readers (paired)
             va.append(a.stat(w))
             vb.append(b.stat(w))
-        da = np.nanmean(va) if np.isfinite(va).any() else np.nan
-        db = np.nanmean(vb) if np.isfinite(vb).any() else np.nan
-        diffs[i] = da - db
+        # An undefined segment invalidates the draw for the fixed set of segments.
+        diffs[i] = np.mean(va) - np.mean(vb)
     d = diffs[np.isfinite(diffs)]
     sd = float(d.std()) if d.size else float("nan")
     return dict(stat_a=sa, stat_b=sb, diff=sa - sb,
                 ci95=[float(np.percentile(d, 2.5)), float(np.percentile(d, 97.5))] if d.size else [np.nan, np.nan],
                 p_diff_le_0=float((d <= 0).mean()) if d.size else float("nan"),
-                sd=sd, mde_80pct=2.8 * sd, n_boot=int(d.size), n_blocks=int(n_blocks))
+                sd=sd, mde_80pct=2.8 * sd, n_boot=int(d.size), n_blocks=n_blocks, segment_indices=segment_indices)
 
 
 def bootstrap_ci(segs: Sequence[SegBlocks], n_boot: int = 2000, seed: int = 0) -> list[float]:
-    """95 % interval of one reader's benchmark statistic."""
+    """95 % interval on the segments scorable before resampling."""
+    scorable = [segment for segment in segs if np.isfinite(segment.stat())]
+    if not scorable:
+        return [np.nan, np.nan]
+
     rng = np.random.default_rng(seed)
-    vals = []
+    values = []
     for _ in range(n_boot):
-        per = [s.stat(draw_weights(s, rng)) for s in segs]
-        vals.append(np.nanmean(per) if np.isfinite(per).any() else np.nan)
-    v = np.array(vals)
-    v = v[np.isfinite(v)]
-    return [float(np.percentile(v, 2.5)), float(np.percentile(v, 97.5))] if v.size else [np.nan, np.nan]
+        draw = [segment.stat(draw_weights(segment, rng)) for segment in scorable]
+        if np.isfinite(draw).all():
+            values.append(np.mean(draw))
+    return np.percentile(values, [2.5, 97.5]).tolist() if values else [np.nan, np.nan]
