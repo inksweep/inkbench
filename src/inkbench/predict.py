@@ -109,19 +109,69 @@ def _cfg(inp: Input, mode: str):
                        keep_raw=True, reference_storage=True)
 
 
+def _validate_raw_tiff(raw: Path) -> None:
+    """Check the series used by score_map without decoding its pixels."""
+    import struct
+
+    import tifffile
+
+    try:
+        with tifffile.TiffFile(raw) as tiff:
+            series = tiff.series[0]
+            page = series.pages[0]
+            if series.ndim != 2 or page.ndim != 2:
+                raise ValueError("expected a 2D map")
+            if page.dtype is None or page.dtype.kind not in "buif":
+                raise ValueError(f"expected real-valued samples, got {page.dtype}")
+            offsets, counts = page.dataoffsets, page.databytecounts
+            size = tiff.filehandle.size
+            if not offsets or len(offsets) != len(counts) or any(
+                offset <= 0 or count <= 0 or offset + count > size for offset, count in zip(offsets, counts)
+            ):
+                raise ValueError("missing or truncated pixel data")
+    except (OSError, ValueError, IndexError, struct.error) as exc:
+        raise RuntimeError(f"invalid raw prediction TIFF: {raw}: {exc}") from exc
+
+
+def _check_marker(marker: Path, digest: str) -> None:
+    try:
+        settings = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"{marker}: invalid resume marker: {exc}") from exc
+    if not isinstance(settings, dict):
+        raise RuntimeError(f"{marker}: invalid resume marker: expected a JSON object")
+    if settings.get("digest") != digest:
+        raise RuntimeError(f"{marker}: made with other settings. Use a new output folder.")
+
+
 def _is_done(inp: Input, spec, mode: str) -> bool:
-    """Every orientation's raw map exists and its inksweep marker carries the digest of these exact settings."""
+    """Every orientation has a matching settings marker and a structurally valid raw map."""
     from inksweep.tiling import depth_tag
 
     cfg = _cfg(inp, mode)
+    complete = True
     for o in inp.orientations:
         side = cfg.side(o)
         marker = inp.pred_dir / "ink" / spec.name / ".done" / f"{side}_{depth_tag(DEPTH)}.json"
-        if not (_done(inp, spec.name, side).is_file() and marker.is_file()):
-            return False
-        if json.loads(marker.read_text()).get("digest") != cfg.digest(spec):
-            raise RuntimeError(f"{marker}: made with other settings; delete {inp.pred_dir / 'ink' / spec.name}")
-    return True
+        if not marker.is_file():
+            complete = False
+            continue
+        _check_marker(marker, cfg.digest(spec))
+        raw = _done(inp, spec.name, side)
+        if raw.is_file():
+            _validate_raw_tiff(raw)
+        else:
+            complete = False
+    return complete
+
+
+def _check_outputs(inp: Input, name: str, cfg, records) -> list[str]:
+    """Require raw maps even on a no-op resume. Return explicit skip reasons for the log."""
+    skipped = {r.orientation: r.skipped for r in records if r.skipped}
+    for orientation in inp.orientations:
+        if orientation not in skipped:
+            _validate_raw_tiff(_done(inp, name, cfg.side(orientation)))
+    return list(skipped.values())
 
 
 def _worker(rank: int, device: str, my_inputs: list, results, readers: Sequence[ReaderRef], mode: str) -> None:
@@ -148,7 +198,7 @@ def _worker(rank: int, device: str, my_inputs: list, results, readers: Sequence[
             try:
                 recs = sweep.run_reader(spec, files)
                 results.put(("ok", dict(input=inp.key, reader=name, maps=len(recs), seconds=round(time.time() - t0, 1),
-                                        skipped=[r.skipped for r in recs if r.skipped])))
+                                        skipped=_check_outputs(inp, name, sweep.cfg, recs))))
             except Exception:
                 results.put(("error", f"{inp.key} {name}: {traceback.format_exc()}"))
         del sweep
@@ -161,7 +211,12 @@ def run(inputs: Sequence[Input], readers: Sequence[ReaderRef], gpus: Sequence[st
     to the devices largest first. One failing pair is recorded and the rest still run; the stage then raises so the
     run is visibly incomplete (rerun resumes)."""
     specs = [build_spec(r)[0] for r in readers]          # fetch / verify weights once, before the workers start
-    todo = [i for i in inputs if not all(_is_done(i, sp, mode) for sp in specs)]
+    todo = []
+    for inp in inputs:
+        # A missing map must not hide a later reader's incompatible settings.
+        complete = [_is_done(inp, spec, mode) for spec in specs]
+        if not all(complete):
+            todo.append(inp)
     if not todo:
         LOG.info("all predictions present")
         return []
