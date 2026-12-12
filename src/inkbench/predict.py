@@ -17,8 +17,10 @@ import logging
 import multiprocessing as mp
 import os
 import queue
+import tempfile
 import time
 import traceback
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Sequence
@@ -48,6 +50,65 @@ class ReaderRef:
         name, rest = text.split("=", 1)
         plugin, _, ck = rest.partition(":")
         return ReaderRef(name, plugin, tuple(c for c in ck.replace(",", "+").split("+") if c))
+
+
+class ReaderNameError(ValueError):
+    """Two requested readers would share a worker entry or a prediction directory."""
+
+
+def validate_reader_names(readers: Sequence[ReaderRef]) -> None:
+    """Each worker keys its specs and output directories by reader name."""
+    seen: set[str] = set()
+    for ref in readers:
+        if ref.name in seen:
+            raise ReaderNameError(f"duplicate reader name {ref.name!r}. Give each prediction reader a distinct name.")
+        seen.add(ref.name)
+
+
+def _check_reader_directories(inputs: Sequence[Input], readers: Sequence[ReaderRef]) -> None:
+    # Case and Unicode normalization depend on the output volume. Only probe
+    # names that might alias, and never create the actual prediction folders.
+    groups: dict[str, list[str]] = {}
+    for ref in readers:
+        name = ref.name
+        if name and Path(name).name == name and name != "..":
+            groups.setdefault(unicodedata.normalize("NFD", name.casefold()), []).append(name)
+    candidates = [names for names in groups.values() if len(names) > 1]
+    if not candidates:
+        return
+
+    checked: set[tuple[Path, tuple[str, ...]]] = set()
+    for inp in inputs:
+        folder = inp.pred_dir / "ink"
+        for names in candidates:
+            message = f"reader names {names!r} share a prediction directory under {folder}"
+            existing: set[tuple[int, int]] = set()
+            missing = []
+            for name in names:
+                try:
+                    stat = (folder / name).stat()
+                except FileNotFoundError:
+                    missing.append(name)
+                    continue
+                key = (stat.st_dev, stat.st_ino)
+                if key in existing:
+                    raise ReaderNameError(message)
+                existing.add(key)
+            # A completed run can live on read-only storage. Probe only if
+            # two or more names cannot already be compared by inode.
+            if len(missing) < 2:
+                continue
+            parent = next(p for p in (folder, *folder.parents) if p.is_dir())
+            probe = (parent, tuple(missing))
+            if probe in checked:
+                continue
+            with tempfile.TemporaryDirectory(dir=parent, prefix=".inkbench-reader-") as tmp:
+                for name in missing:
+                    try:
+                        (Path(tmp) / name).mkdir()
+                    except FileExistsError as exc:
+                        raise ReaderNameError(message) from exc
+            checked.add(probe)
 
 
 def build_spec(ref: ReaderRef):
@@ -160,6 +221,8 @@ def run(inputs: Sequence[Input], readers: Sequence[ReaderRef], gpus: Sequence[st
     """Predict every (input, reader) not done yet on the CUDA devices ``gpus`` (see :func:`devices`); inputs are dealt
     to the devices largest first. One failing pair is recorded and the rest still run; the stage then raises so the
     run is visibly incomplete (rerun resumes)."""
+    validate_reader_names(readers)
+    _check_reader_directories(inputs, readers)
     specs = [build_spec(r)[0] for r in readers]          # fetch / verify weights once, before the workers start
     todo = [i for i in inputs if not all(_is_done(i, sp, mode) for sp in specs)]
     if not todo:
