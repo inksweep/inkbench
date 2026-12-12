@@ -7,6 +7,7 @@ and paired comparisons against a reference reader.
 from __future__ import annotations
 
 import json
+import math
 from typing import Optional, Sequence
 
 import numpy as np
@@ -15,6 +16,7 @@ from . import paths
 from .bootstrap import bootstrap_ci, paired_bootstrap
 from .catalog import BENCHMARKS
 from .published import PUBLISHED, verdict
+from .report_files import publish
 from .score import load_blocks
 
 HIGHER_IS_BETTER = {"fa80_russo": False, "fa80_exact": False, "fa80_nieuwlaar": False}
@@ -29,8 +31,12 @@ def _scores(bench: str) -> dict[str, dict]:
     return out
 
 
+def _finite(value: Optional[float]) -> Optional[float]:
+    return value if value is not None and math.isfinite(value) else None
+
+
 def _fmt(v: Optional[float], nd: int = 3) -> str:
-    return "-" if v is None or v != v else f"{v:.{nd}f}"
+    return "-" if _finite(v) is None else f"{v:.{nd}f}"
 
 
 def leak_cell(score: dict, protocols: Sequence[str]) -> str:
@@ -57,14 +63,14 @@ def reproduction() -> list[dict]:
         got_per = (sc.get("_external", {}).get(reader, {}) if external
                    else sc.get(reader, {}).get(proto, {}).get("per_segment", {}))
         if isinstance(want, list):
-            pairs = [(t, w, got_per.get(t)) for t, w in zip(tags, want) if w is not None]
+            pairs = [(t, w, _finite(got_per.get(t))) for t, w in zip(tags, want) if w is not None]
             have = [(t, w, g) for t, w, g in pairs if g is not None]
             got_mean = float(np.mean([g for _, _, g in have])) if have and len(have) == len(pairs) else None
             want_mean = float(np.mean([w for _, w, _ in pairs])) if pairs else None
             worst = max((abs(g - w) for _, w, g in have), default=None)
         else:
-            vals = list(got_per.values())
-            got_mean, want_mean, worst = (vals[0] if vals else None), float(want), None
+            got_mean = _finite(next(iter(got_per.values()), None))
+            want_mean, worst = float(want), None
         v = verdict(got_mean, want_mean, external, kind) if got_mean is not None else "missing"
         rows.append(dict(benchmark=bench, protocol=proto, reader=reader, published=want_mean, ours=got_mean,
                          delta=None if got_mean is None else got_mean - want_mean, worst_segment_delta=worst,
@@ -120,6 +126,20 @@ def _reproduction_lines(rep: Sequence[dict]) -> list[str]:
     return out
 
 
+def _reproduction_json(rows: Sequence[dict]) -> str:
+    report = dict(rows=rows, counts=verdict_counts(rows))
+    return json.dumps(report, indent=1, default=float, allow_nan=False)
+
+
+def _comparisons_json(rows: Sequence[dict]) -> str:
+    saved = []
+    for row in rows:
+        entry = {key: _finite(value) if isinstance(value, float) else value for key, value in row.items()}
+        entry["ci95"] = [_finite(bound) for bound in row["ci95"]]
+        saved.append(entry)
+    return json.dumps(saved, indent=1, allow_nan=False)
+
+
 def _comparison_lines(comp: Sequence[dict], reference: str, n_boot: int) -> list[str]:
     out = [f"## Paired block bootstrap against {reference} ({n_boot} draws; difference = reader - {reference})", "",
            "| benchmark | protocol | reader | reader value | reference value | difference [95 % CI] | MDE | "
@@ -143,6 +163,10 @@ def render(reference: str = "readerv3", n_boot: int = 2000) -> str:
                 "| reader | " + " | ".join(f"{p}{' (primary)' if p == b.primary else ''}" for p in b.protocols)
                 + " | trained on a test segment (? = unknown) |", "|---" * (len(b.protocols) + 2) + "|"]
         for r in readers:
+            # Legacy reader JSON can contain nonfinite means even when blocks are present.
+            for protocol in sc[r].values():
+                if isinstance(protocol, dict) and "mean" in protocol:
+                    protocol["mean"] = _finite(protocol["mean"])
             cells = []
             for p in b.protocols:
                 m = sc[r].get(p, {}).get("mean")
@@ -160,22 +184,18 @@ def render(reference: str = "readerv3", n_boot: int = 2000) -> str:
     comp = comparisons(reference, n_boot)
     out += _comparison_lines(comp, reference, n_boot)
     text = "\n".join(out) + "\n"
-    root = paths.results()
-    root.mkdir(parents=True, exist_ok=True)
-    (root / "TABLE.md").write_text(text)
-    (root / "REPRODUCTION.json").write_text(json.dumps(dict(rows=rep, counts=verdict_counts(rep)), indent=1,
-                                                       default=float))
-    (root / "COMPARISONS.json").write_text(json.dumps(comp, indent=1, default=float))
+    publish(paths.results(), {
+        "TABLE.md": text,
+        "REPRODUCTION.json": _reproduction_json(rep),
+        "COMPARISONS.json": _comparisons_json(comp),
+    })
     return text
 
 
 def render_reproduction() -> str:
     """The reproduction table alone (fast: no bootstrap); writes REPRODUCTION.json."""
     rep = reproduction()
-    root = paths.results()
-    root.mkdir(parents=True, exist_ok=True)
-    (root / "REPRODUCTION.json").write_text(json.dumps(dict(rows=rep, counts=verdict_counts(rep)), indent=1,
-                                                       default=float))
+    publish(paths.results(), {"REPRODUCTION.json": _reproduction_json(rep)})
     return "\n".join(_reproduction_lines(rep)) + "\n"
 
 

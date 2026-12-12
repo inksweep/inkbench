@@ -20,6 +20,99 @@ def _put(root, bench, reader, proto, per_segment):
     p.write_text(json.dumps(s))
 
 
+def _reject_constant(token):
+    raise ValueError(f"invalid JSON constant {token}")
+
+
+def test_reproduction_exports_unavailable_scores(tmp_path, monkeypatch):
+    monkeypatch.setenv("INKBENCH_RESULTS", str(tmp_path))
+    benchmark = "p1447"
+    tags = [seg.tag for seg in table.BENCHMARKS[benchmark].segs]
+    reader = "ext:predictions/v8in.png"
+    external = tmp_path / "scores" / benchmark / "_external.json"
+    external.parent.mkdir(parents=True)
+    _put(tmp_path, "p0139_blank", "readerv3", "fa80_russo", {"w053": float("-inf")})
+
+    for values, expected_mean, expected_worst in (
+        ([float("nan"), float("nan")], None, None),
+        ([0.9, float("inf")], None, abs(0.9 - 0.862)),
+        ([0.862, 0.810], (0.862 + 0.810) / 2, 0.0),
+    ):
+        external.write_text(json.dumps({reader: dict(zip(tags, values))}))
+        for render in (table.render_reproduction, table.render):
+            render()
+            saved = json.loads((tmp_path / "REPRODUCTION.json").read_text(), parse_constant=_reject_constant)
+            row = next(row for row in saved["rows"] if row["reader"] == reader)
+            assert row["ours"] == expected_mean
+            assert row["delta"] == (None if expected_mean is None else 0.0)
+            assert row["worst_segment_delta"] == expected_worst
+            assert (row["verdict"] == "missing") == (expected_mean is None)
+            scalar = next(row for row in saved["rows"]
+                          if (row["benchmark"], row["reader"], row["protocol"])
+                          == ("p0139_blank", "readerv3", "fa80_russo"))
+            assert scalar["ours"] is None and scalar["delta"] is None
+            assert scalar["verdict"] == "missing"
+
+
+def test_saved_comparison_json_handles_unavailable_statistics(tmp_path, monkeypatch):
+    import numpy as np
+
+    from inkbench.bootstrap import hp_blocks
+
+    monkeypatch.setenv("INKBENCH_RESULTS", str(tmp_path))
+    key = np.tile([-1.0, 1.0], (32, 16))
+    full_mask = np.ones_like(key, dtype=bool)
+    half_mask = np.indices(key.shape)[0] < 16
+    blocks = tmp_path / "blocks" / "hp8"
+    blocks.mkdir(parents=True)
+    for reader, pred in (("candidate", key), ("reference", -key)):
+        scores = {"short": 0.5, "full": 0.5}
+        _put(tmp_path, "hp8", reader, "hp_exact", scores)
+        _put(tmp_path, "hp8", reader, "human_near2mm_exact", scores)
+        short = hp_blocks(pred, key, half_mask, block=32)
+        full = hp_blocks(pred, key, full_mask, block=32)
+        np.savez_compressed(
+            blocks / f"{reader}.npz",
+            **short.save_dict("hp_exact|short"),
+            **full.save_dict("human_near2mm_exact|full"),
+        )
+
+    for draws in (20, 0):
+        report = table.render("reference", n_boot=draws)
+        saved = tmp_path / "COMPARISONS.json"
+        rows = {r["protocol"]: r for r in json.loads(saved.read_text(), parse_constant=_reject_constant)}
+        unavailable = rows["hp_exact"]
+        for field in ("stat_a", "stat_b", "diff", "p_diff_le_0", "sd", "mde_80pct"):
+            assert unavailable[field] is None
+        assert unavailable["ci95"] == [None, None]
+        assert unavailable["n_boot"] == 0
+        assert unavailable["significant_better"] is False
+        valid = rows["human_near2mm_exact"]
+        assert valid["diff"] == 2.0
+        assert valid["ci95"] == ([2.0, 2.0] if draws else [None, None])
+        assert valid["n_boot"] == draws
+        assert valid["significant_better"] is bool(draws)
+        assert "[-, -]" in report
+
+
+def test_table_uses_missing_cells_for_legacy_nonfinite_scores(tmp_path, monkeypatch):
+    monkeypatch.setenv("INKBENCH_RESULTS", str(tmp_path))
+    scores = tmp_path / "scores" / "p1447"
+    scores.mkdir(parents=True)
+    (scores / "candidate.json").write_text(json.dumps({
+        "hf_mask": {"mean": float("-inf")},
+        "hf_mask_edge200": {"mean": 0.75},
+    }))
+    (scores / "_external.json").write_text(json.dumps({
+        "ext:fixture": {"nan": float("nan"), "pos": float("inf"), "neg": float("-inf"), "finite": 0.0},
+    }))
+    (scores / "overflow.json").write_text('{"hf_mask": {"mean": 1e400, "per_segment": {"w058": -1e400}}}')
+    report = table.render(n_boot=5)
+    assert "| overflow | - | - | no |" in report
+    assert "| candidate | - | 0.750 [-, -] | no |" in report
+    assert "ext:fixture: nan -, pos -, neg -, finite 0.000" in report
+
+
 def test_reproduction_verdicts(tmp_path, monkeypatch):
     monkeypatch.setenv("INKBENCH_RESULTS", str(tmp_path))
     _put(tmp_path, "p0139_blank", "readerv3", "fa80_russo", {"w053": 0.0545 + 0.001})

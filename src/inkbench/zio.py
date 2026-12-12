@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Optional
 
 import numpy as np
@@ -86,9 +87,10 @@ def atomic_write_text(path: str | Path, text: str) -> Path:
     """Write via a temporary file and ``os.replace`` (a kill mid-write never leaves a half file)."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(text)
-    os.replace(tmp, path)
+    with TemporaryDirectory(prefix=f".{path.name}.", dir=path.parent) as directory:
+        tmp = Path(directory) / path.name
+        tmp.write_text(text)
+        os.replace(tmp, path)
     return path
 
 
