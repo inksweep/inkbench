@@ -21,7 +21,7 @@ from typing import Optional
 import numpy as np
 
 from . import metrics as M
-from . import paths
+from . import paths, score_files
 from .bootstrap import SegBlocks, auc_blocks, fa_blocks, hp_blocks
 from .catalog import BENCHMARKS, W047, W053, Benchmark
 from .data import local_segment
@@ -427,16 +427,14 @@ def score_benchmark(bench_name: str, readers: Optional[list[str]] = None, plugin
         spec = reader_spec(name, plugins)
         res, blocks = SCORERS[bench.kind](bench, spec)
         for proto, r in res.items():
-            vals = [x for x in r["per_segment"].values() if x is not None and x == x]
+            vals = [x for x in r["per_segment"].values() if x is not None and np.isfinite(x)]
             r["mean"] = float(np.mean(vals)) if vals else None
             r["trained_on"] = {s.tag: leakage(name, s.sample, local_segment(s).name) for s in bench.segs}
-        (out_dir / f"{name}.json").write_text(json.dumps(res, indent=1, default=float))
         flat = {}
         for proto, items in blocks.items():
             for tag, sb in items:
                 flat.update(sb.save_dict(f"{proto}|{tag}"))
-        if flat:
-            np.savez_compressed(blk_dir / f"{name}.npz", **flat)
+        score_files.publish(out_dir / f"{name}.json", res, blk_dir / f"{name}.npz", flat)
         summary[name] = {p: r.get("mean") for p, r in res.items()}
         LOG.info("%s %s: %s", bench_name, name, summary[name])
     ext = score_external(bench_name)
@@ -447,9 +445,9 @@ def score_benchmark(bench_name: str, readers: Optional[list[str]] = None, plugin
 
 def load_blocks(bench_name: str, reader: str, protocol: str) -> list[tuple[str, SegBlocks]]:
     """The block statistics of one reader on one protocol, as (segment tag, SegBlocks) sorted by tag."""
-    p = paths.results() / "blocks" / bench_name / f"{reader}.npz"
-    if not p.is_file():
-        return []
-    z = dict(np.load(p, allow_pickle=False))
+    results = paths.results()
+    archive = results / "blocks" / bench_name / f"{reader}.npz"
+    report = results / "scores" / bench_name / f"{reader}.json"
+    z = score_files.load_archive(report, archive)
     tags = sorted({k.split("|")[1] for k in z if k.startswith(f"{protocol}|") and k.endswith("|kind")})
     return [(t, SegBlocks.from_dict(z, f"{protocol}|{t}")) for t in tags]
