@@ -245,7 +245,8 @@ def hp_score(key: np.ndarray, pred: np.ndarray, valid: np.ndarray, sigma: float 
         mm = m & np.roll(m, s, 0)
         nulls.append(abs(_r(ph[mm], np.roll(kh, s, 0)[mm])))
     res["null_max"] = float(np.nanmax(nulls)) if np.isfinite(nulls).any() else float("nan")
-    res["_hp_pred"], res["_hp_key"], res["_mask"] = ph, kh, m           # for the block bootstrap (dropped on save)
+    # Bootstrap rows use the same core for every reader, but only observed pixels enter the sums.
+    res.update(_hp_pred=ph, _hp_key=kh, _mask=m, _core=core)
     return res
 
 

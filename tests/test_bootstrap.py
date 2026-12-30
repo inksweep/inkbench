@@ -45,6 +45,48 @@ def test_fa_and_hp_block_stats():
     assert hb.stat() == pytest.approx(np.corrcoef(a.ravel(), b.ravel())[0, 1], abs=1e-9)
 
 
+@pytest.mark.parametrize("empty_core", [False, True])
+def test_hp_blocks_reuse_the_reader_independent_core(monkeypatch, empty_core):
+    from types import SimpleNamespace
+
+    from inkbench import refs, score
+
+    rng = np.random.default_rng(3)
+    teacher = rng.random((256, 512), dtype=np.float32) * 255
+    teacher[50:70, 400:420] = np.nan
+    valid = np.ones_like(teacher, bool)
+    valid[140:160, 330:350] = False
+    if empty_core:
+        valid[:] = False
+        valid[100:110, 300:310] = True
+    q = rng.integers(1, 256, teacher.shape, np.uint8)
+    q[:, :256] = 0  # a blind reader still has a row for this block in the paired bootstrap
+    ref = SimpleNamespace(valid_mid=valid, teacher=lambda channel, route: teacher)
+    bench = SimpleNamespace(segs=[SimpleNamespace(tag="seg")], protocols=["hp_exact"])
+    monkeypatch.setattr(refs, "SegmentRefs", lambda path: ref)
+    monkeypatch.setattr(score, "local_segment", lambda seg: None)
+    monkeypatch.setattr(score, "_input", lambda bench, seg: None)
+    monkeypatch.setattr(score, "_map", lambda inp, spec: q)
+
+    mask = valid & np.isfinite(teacher)
+    gauss = M._gauss
+    core = mask & (gauss(mask.astype(np.float32), 2 * M.HP_SIGMA_PX) > 0.999)
+    core_blurs = 0
+
+    def count_blurs(a, sigma):
+        nonlocal core_blurs
+        if sigma == 2 * M.HP_SIGMA_PX and np.array_equal(a, mask):  # inked key has the same sigma
+            core_blurs += 1
+        return gauss(a, sigma)
+
+    monkeypatch.setattr(M, "_gauss", count_blurs)
+    _, blocks = score.score_hp(bench, None)
+    sb = blocks["hp_exact"][0][1]
+    np.testing.assert_array_equal(sb.block_ids["sums"], [] if empty_core else [0, 1])
+    np.testing.assert_array_equal(sb.arrays["sums"][:, 0], [] if empty_core else [0, core[:, 256:].sum()])
+    assert core_blurs == 1
+
+
 def test_save_roundtrip_and_alignment():
     q, pos, neg = _maps()
     sb = B.auc_blocks(q, pos, neg)
