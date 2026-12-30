@@ -95,6 +95,43 @@ def _input(bench: Benchmark, seg) -> Input:
 
 
 # ----------------------------------------------------------------------------------------------- per kind
+def _distance_mask(mask: np.ndarray, radius: int, compare: np.ufunc) -> np.ndarray:
+    """Threshold the 2D Euclidean distance to zeros without a full-size distance array."""
+    from scipy import ndimage
+
+    rows = 1024
+    result = np.full(mask.shape, compare(np.inf, radius), dtype=bool)
+    if mask.all():
+        # With no zeros SciPy measures from (-1, 0). Only the top-left corner can be within radius.
+        corner = mask[:radius, :radius]
+        result[:radius, :radius] = compare(ndimage.distance_transform_edt(corner), radius)
+        return result
+
+    # Reuse SciPy's nearest-zero coordinates. Only the central rows need squared distances.
+    indices = np.empty((2, min(len(mask), rows + 2 * radius), mask.shape[1]), dtype=np.int32)
+    columns = np.arange(mask.shape[1], dtype=np.int32)
+    for y in range(0, len(mask), rows):
+        # Zeros outside this overlap are strictly farther than radius from every output row.
+        top = max(0, y - radius)
+        strip = mask[top:y + rows + radius]
+        if strip.all():
+            continue  # No nearby zero. Avoid introducing SciPy's implicit one at the strip boundary.
+        ndimage.distance_transform_edt(strip, return_distances=False, return_indices=True,
+                                       indices=indices[:, :len(strip)])
+        start = y - top
+        out = result[y:y + rows]
+        dy, dx = indices[:, start:start + len(out)]
+        dy -= np.arange(start, start + len(dy), dtype=np.int32)[:, None]
+        dx -= columns
+        # The strip bounds dy. Bound dx too so squaring cannot overflow int32 on wide maps.
+        np.clip(dx, -radius - 1, radius + 1, out=dx)
+        dy *= dy
+        dx *= dx
+        dy += dx
+        compare(dy, radius * radius, out=out)
+    return result
+
+
 def score_human_map(bench: Benchmark, spec) -> tuple[dict, dict]:
     from .refs import SegmentRefs
 
@@ -129,10 +166,8 @@ def score_human_map(bench: Benchmark, spec) -> tuple[dict, dict]:
                     sup = lab.get("supervision", np.zeros_like(ink))
                     val_m = lab.get("validation", np.zeros_like(ink))
                     if target == "human_near2mm":
-                        from scipy import ndimage
-
                         h = lab["ink_frac"]
-                        near = ndimage.distance_transform_edt(h < 0.5) <= 214
+                        near = _distance_mask(h < 0.5, 214, np.less_equal)
                         pos, neg = v & (h >= 0.5), v & near & (h < 0.05)
                         val = M.auc_tauil(q[pos], q[neg])
                     else:
@@ -285,8 +320,6 @@ def score_hf1447(bench: Benchmark, spec) -> tuple[dict, dict]:
     """``hf_mask``: inside the dataset's certainty mask (label > 127 = ink), as the dataset card scores.
     ``hf_mask_edge200``: Jashann's rule for the published Reader V3 / v2 rows: mask, CT present in the middle layer,
     and >= 200 px from the edge of the rendered area."""
-    from scipy import ndimage
-
     res = {p: {"per_segment": {}, "blind_orientation": {}, "notes": []} for p in bench.protocols}
     blocks = {p: [] for p in bench.protocols}
     for seg in bench.segs:
@@ -303,7 +336,7 @@ def score_hf1447(bench: Benchmark, spec) -> tuple[dict, dict]:
 
             layers = sorted((d / "layers").glob("*.tif"))
             ct = tifffile.imread(layers[len(layers) // 2]) > 0
-            regions["hf_mask_edge200"] = mask & ct & (ndimage.distance_transform_edt(ct) >= 200)
+            regions["hf_mask_edge200"] = mask & ct & _distance_mask(ct, 200, np.greater_equal)
         other = [o for o in inp.orientations if o != inp.reading]
         qb = _map(inp, spec, other[0]) if other else None
         for proto, reg in regions.items():
@@ -377,10 +410,8 @@ def score_hp(bench: Benchmark, spec) -> tuple[dict, dict]:
                 res["human_near2mm_exact"]["notes"].append(f"{seg.tag}: {e}")
                 lab = None
             if lab is not None and "ink_frac" in lab:
-                from scipy import ndimage
-
                 hf = lab["ink_frac"]
-                near = ndimage.distance_transform_edt(hf < 0.5) <= 214
+                near = _distance_mask(hf < 0.5, 214, np.less_equal)
                 pos, neg = v & (hf >= 0.5), v & near & (hf < 0.05)
                 val = M.auc_tauil(q[pos], q[neg])
                 if val is not None:
