@@ -101,6 +101,7 @@ def score_human_map(bench: Benchmark, spec) -> tuple[dict, dict]:
     res: dict = {p: {"per_segment": {}, "notes": []} for p in bench.protocols}
     blocks: dict = {p: [] for p in bench.protocols}
     resizer = "torch" if bench.name == "p0009b" else "cv2"
+    last_human = {p.rpartition("_")[2]: i for i, p in enumerate(bench.protocols) if p.startswith("human")}
     for seg in bench.segs:
         inp = _input(bench, seg)
         q = _map(inp, spec)
@@ -108,23 +109,28 @@ def score_human_map(bench: Benchmark, spec) -> tuple[dict, dict]:
             continue
         r = SegmentRefs(local_segment(seg))
         v = r.valid_mid
-        for proto in bench.protocols:
+        labels = {}
+
+        # Keep masks local to one protocol. Only decoded labels needed again survive the call.
+        def score_protocol(i: int, proto: str) -> None:
             target, _, route = proto.rpartition("_")
             val, sb, note = None, None, ""
             try:
                 if target == "map":
                     t = r.teacher("canon", route, resizer)
                     if t is None:
-                        continue
+                        return
                     pos, neg = v & (t >= 128), v & (t <= 40)
                     val = M.auc_russo(q[pos], q[neg]) if route == "compat" else M.auc_u8(q[pos], q[neg])
                     sb = auc_blocks(q, pos, neg)
                 elif target.startswith("human"):
-                    lab = r.labels(route)
+                    if route not in labels:
+                        labels[route] = r.labels(route)
+                    lab = labels.pop(route) if i == last_human[route] else labels[route]
                     if lab is None or "inklabels" not in lab:
-                        continue
+                        return
                     if bench.name == "p0009b" and seg.tag != bench.meta.get("human_segment"):
-                        continue
+                        return
                     ink = lab["inklabels"]
                     sup = lab.get("supervision", np.zeros_like(ink))
                     val_m = lab.get("validation", np.zeros_like(ink))
@@ -154,6 +160,9 @@ def score_human_map(bench: Benchmark, spec) -> tuple[dict, dict]:
                 blocks[proto].append((seg.tag, sb))
             if note:
                 res[proto]["notes"].append(f"{seg.tag}: {note}")
+
+        for i, proto in enumerate(bench.protocols):
+            score_protocol(i, proto)
     return res, blocks
 
 
