@@ -59,3 +59,24 @@ def test_level_of():
     assert C.level_of((fine.canvas(0) // 4, fine.canvas(1) // 4), fine) == 2
     with pytest.raises(ValueError):
         C.level_of((123, 456), fine)
+
+
+@pytest.mark.parametrize("axis", [0, 1])
+@pytest.mark.parametrize("fill", [np.nan, 0.0])
+def test_axis_resample_across_strips(axis, fill):
+    # Reversed, strided input. The output has two full strips and a partial one.
+    a = np.arange(263 * 82, dtype=np.float32).reshape(263, 82)[::-1, ::2]
+    a[127, 7] = np.nan
+    n = a.shape[axis]
+    coord = np.arange(259 if axis == 0 else 43) % (n - 1) + 0.25
+    coord[[0, 1, -2, -1]] = [-0.51, -0.5, n - 0.5, n - 0.49]
+    out = C._axis_resample(a, coord, axis, fill)
+
+    src = np.moveaxis(a, axis, 0)
+    expected = np.empty((len(coord), src.shape[1]), np.float32)
+    expected[[0, -1]] = fill
+    expected[1], expected[-2] = src[0], src[-1]
+    i = coord[2:-2].astype(int)
+    expected[2:-2] = src[i] * 0.75 + src[i + 1] * 0.25
+    assert out.dtype == np.float32
+    np.testing.assert_array_equal(out, np.moveaxis(expected, 0, axis))

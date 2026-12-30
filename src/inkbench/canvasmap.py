@@ -121,10 +121,20 @@ def _axis_resample(a: np.ndarray, src_coord: np.ndarray, axis: int, fill: float)
     w = (src_coord - i0).astype(np.float32)
     ok = (src_coord >= -0.5) & (src_coord <= n - 0.5)
     i0c, i1c = np.clip(i0, 0, n - 1), np.clip(i0 + 1, 0, n - 1)
-    lo, hi = np.take(a, i0c, axis=axis), np.take(a, i1c, axis=axis)
-    shp = [1, 1]
-    shp[axis] = -1
-    out = lo * (1 - w.reshape(shp)) + hi * w.reshape(shp)
+    # Limit the two gathers and weighted products to a strip, even for the column pass.
+    shape = list(a.shape)
+    shape[axis] = len(src_coord)
+    out = np.empty(shape, dtype=np.result_type(a.dtype, w.dtype))
+    strip_rows = 128
+    for start in range(0, shape[0], strip_rows):
+        rows = slice(start, start + strip_rows)
+        if axis == 0:
+            lo, hi = a[i0c[rows]], a[i1c[rows]]
+            weight = w[rows, None]
+        else:
+            lo, hi = np.take(a[rows], i0c, axis=1), np.take(a[rows], i1c, axis=1)
+            weight = w[None, :]
+        out[rows] = lo * (1 - weight) + hi * weight
     if not ok.all():
         sl = [slice(None), slice(None)]
         sl[axis] = ~ok
@@ -144,16 +154,16 @@ def warp_fine_to_coarse(img: np.ndarray, fine: MeshGeom, coarse: MeshGeom, out_s
     out_shape = tuple(out_shape or coarse.canvas_shape)
     lev = level_of(img.shape[:2], fine) if fine_level is None else int(fine_level)
     src = (np.asarray(img) > 0).astype(np.float32) if kind == "mask" else np.asarray(img, dtype=np.float32)
-    stretched = cv2.resize(src, (out_shape[1], out_shape[0]), interpolation=cv2.INTER_AREA)
+    out = cv2.resize(src, (out_shape[1], out_shape[0]), interpolation=cv2.INTER_AREA)
+    del src
     f = 2 ** lev
-    out = stretched
     for axis in (0, 1):
         r = out_shape[axis] / img.shape[axis]                        # the resize ratio actually applied
         pc = np.arange(out_shape[axis], dtype=np.float64)
         pf0 = coarse_to_fine(pc, fine, coarse, axis)                 # level-0 fine coordinate
         pfl = (pf0 - (f - 1) / 2.0) / f                              # its coordinate on the image's level
         out = _axis_resample(out, (pfl + 0.5) * r - 0.5, axis, 0.0 if kind == "mask" else np.nan)
-    return out >= 0.5 if kind == "mask" else out.astype(np.float32)
+    return out >= 0.5 if kind == "mask" else out
 
 
 def naive_fine_to_coarse(img: np.ndarray, out_shape: tuple[int, int], kind: str = "map") -> np.ndarray:
