@@ -111,6 +111,11 @@ def auc_blocks(score_u8: np.ndarray, pos: np.ndarray, neg: np.ndarray, block: in
                min_px: int = MIN_PX) -> SegBlocks:
     ids, hp = hist_blocks(score_u8, pos, block)
     _, hn = hist_blocks(score_u8, neg, block)
+    return auc_blocks_from_hists(ids, hp, hn, min_px)
+
+
+def auc_blocks_from_hists(ids: np.ndarray, hp: np.ndarray, hn: np.ndarray, min_px: int = MIN_PX) -> SegBlocks:
+    """Filter aligned positive and negative histograms on their combined support."""
     keep = (hp.sum(1) + hn.sum(1)) >= min_px
     return SegBlocks("auc", {"pos": hp[keep], "neg": hn[keep]}, {"pos": ids[keep], "neg": ids[keep]})
 
@@ -119,6 +124,12 @@ def fa_blocks(ink_score_u8: np.ndarray, ink_pos: np.ndarray, blank_score_u8: np.
               block: int = BLOCK, min_px: int = MIN_PX) -> SegBlocks:
     ids_p, hp = hist_blocks(ink_score_u8, ink_pos, block)
     ids_b, hb = hist_blocks(blank_score_u8, blank_valid, block)
+    return fa_blocks_from_hists(ids_p, hp, ids_b, hb, min_px)
+
+
+def fa_blocks_from_hists(ids_p: np.ndarray, hp: np.ndarray, ids_b: np.ndarray, hb: np.ndarray,
+                         min_px: int = MIN_PX) -> SegBlocks:
+    """Filter the ink and blank strata independently."""
     kp, kb = hp.sum(1) >= min_px // 5, hb.sum(1) >= min_px
     return SegBlocks("fa", {"pos": hp[kp], "blank": hb[kb]}, {"pos": ids_p[kp], "blank": ids_b[kb]})
 

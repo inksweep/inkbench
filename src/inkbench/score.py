@@ -22,7 +22,7 @@ import numpy as np
 
 from . import metrics as M
 from . import paths
-from .bootstrap import SegBlocks, auc_blocks, fa_blocks, hp_blocks
+from .bootstrap import SegBlocks, auc_blocks, auc_blocks_from_hists, fa_blocks_from_hists, hist_blocks, hp_blocks
 from .catalog import BENCHMARKS, W047, W053, Benchmark
 from .data import local_segment
 from .inputs import CROP, Input, inputs_for
@@ -195,15 +195,45 @@ def score_native78(bench: Benchmark, spec) -> tuple[dict, dict]:
     return res, blocks
 
 
-def score_blank(bench: Benchmark, spec) -> tuple[dict, dict]:
+def _crop_hists(parts: list[tuple[np.ndarray, np.ndarray]]) -> tuple[np.ndarray, np.ndarray]:
+    """Give each crop a separate block ID range, retaining the order of the crop manifest."""
+    ids = np.concatenate([i + 10_000_000 * k for k, (i, _) in enumerate(parts)])
+    return ids, np.concatenate([h for _, h in parts])
+
+
+def _blank_inputs(bench, spec, crops):
+    """Keep w047 for both teachers. Reduce each w053 crop immediately, since it has no teacher mask."""
+    from .predict import score_map
+
+    want_fa = "fa80_russo" in bench.protocols or "fa80_exact" in bench.protocols
+    ink, blank, blank_hists = [], [], []
+    for seg in (W047, W053):
+        record = crops[seg.tag]
+        for c in record["crops"]:
+            key = f"{seg.sample}/{record['segment']}/crop_{c['y0']}_{c['x0']}"
+            inp = Input(key, c["path"], float(record["voxel_um"]), bench.orientation, (bench.orientation,))
+            try:
+                q = score_map(inp, spec, bench.orientation, (CROP, CROP))
+            except FileNotFoundError:
+                return None
+            valid = np.asarray(open_array(c["path"])[14]) > 0
+            if seg is W047:
+                ink.append((c, q, valid))
+            elif want_fa:
+                blank.append(q[valid])
+                blank_hists.append(hist_blocks(q, valid))
+    return ink, (np.concatenate(blank), _crop_hists(blank_hists)) if want_fa else None
+
+
+def _score_blank_crops(bench, spec, res, blocks) -> bool:
     from .inputs import blank_crops
     from .refs import SegmentRefs
 
-    res = {p: {"per_segment": {}, "notes": []} for p in bench.protocols}
-    blocks: dict = {p: [] for p in bench.protocols}
     crops = blank_crops()
+    inputs = None
     for route, proto in (("compat", "fa80_russo"), ("exact", "fa80_exact")):
-        if proto not in bench.protocols and not (proto == "fa80_russo" and "auc78_w047" in bench.protocols):
+        want_auc = route == "compat" and "auc78_w047" in res
+        if proto not in res and not want_auc:
             continue
         d47 = local_segment(W047)
         r47 = SegmentRefs(d47)
@@ -213,35 +243,44 @@ def score_blank(bench: Benchmark, spec) -> tuple[dict, dict]:
             if proto in res:
                 res[proto]["notes"].append(f"w047: {e}")
             continue
-        pos_l, neg_l, blank_l, sb_pos, sb_blank = [], [], [], [], []
-        for tag, seg in (("w047", W047), ("w053", W053)):
-            for k, c in enumerate(crops[tag]["crops"]):
-                key = f"{seg.sample}/{crops[tag]['segment']}/crop_{c['y0']}_{c['x0']}"
-                inp = Input(key, c["path"], float(crops[tag]["voxel_um"]), bench.orientation, (bench.orientation,))
-                from .predict import score_map
-
-                try:
-                    q = score_map(inp, spec, bench.orientation, (CROP, CROP))
-                except FileNotFoundError:
-                    return res, blocks
-                vv = np.asarray(open_array(c["path"])[14]) > 0
-                if tag == "w047":
-                    rr = ref[c["y0"]:c["y0"] + CROP, c["x0"]:c["x0"] + CROP]
-                    pos, neg = vv & (rr >= 128), vv & (rr <= 40)
-                    pos_l.append(q[pos]); neg_l.append(q[neg])
-                    sb_pos.append((k, q, pos))
-                else:
-                    blank_l.append(q[vv])
-                    sb_blank.append((k, q, vv))
-        pos, neg, blank = (np.concatenate(a) for a in (pos_l, neg_l, blank_l))
-        fa, thr = M.fa_at_recall(pos, blank)
-        if proto in bench.protocols:
+        if inputs is None:
+            inputs = _blank_inputs(bench, spec, crops)
+            if inputs is None:
+                return False
+        ink, blank_data = inputs
+        pos_l, neg_l, pos_hists, neg_hists = [], [], [], []
+        for c, q, valid in ink:
+            rr = ref[c["y0"]:c["y0"] + CROP, c["x0"]:c["x0"] + CROP]
+            pos = valid & (rr >= 128)
+            pos_l.append(q[pos])
+            pos_hists.append(hist_blocks(q, pos))
+            if want_auc:
+                neg = valid & (rr <= 40)
+                neg_l.append(q[neg])
+                neg_hists.append(hist_blocks(q, neg)[1])
+        pos = np.concatenate(pos_l)
+        del rr, ref  # release the full teacher canvas before loading the other route
+        ids, hp = _crop_hists(pos_hists)
+        if proto in res:
+            blank, blank_hists = blank_data
+            fa, thr = M.fa_at_recall(pos, blank)
             res[proto]["per_segment"]["w053"] = fa
             res[proto]["threshold"] = thr
-            blocks[proto].append(("w053", _fa_blocks_multi(sb_pos, sb_blank)))
-        if route == "compat" and "auc78_w047" in bench.protocols:
-            res["auc78_w047"]["per_segment"]["w047"] = M.auc_russo(pos, neg)
-            blocks["auc78_w047"].append(("w047", _auc_blocks_multi(sb_pos, ref, crops["w047"]["crops"])))
+            blocks[proto].append(("w053", fa_blocks_from_hists(ids, hp, *blank_hists)))
+        if want_auc:
+            res["auc78_w047"]["per_segment"]["w047"] = M.auc_russo(pos, np.concatenate(neg_l))
+            hn = np.concatenate(neg_hists)
+            blocks["auc78_w047"].append(("w047", auc_blocks_from_hists(ids, hp, hn)))
+    return True
+
+
+def score_blank(bench: Benchmark, spec) -> tuple[dict, dict]:
+    from .refs import SegmentRefs
+
+    res = {p: {"per_segment": {}, "notes": []} for p in bench.protocols}
+    blocks: dict = {p: [] for p in bench.protocols}
+    if not _score_blank_crops(bench, spec, res, blocks):
+        return res, blocks
     if "fa80_nieuwlaar" in bench.protocols:
         try:
             r47, r53 = SegmentRefs(local_segment(W047)), SegmentRefs(local_segment(W053))
@@ -256,29 +295,6 @@ def score_blank(bench: Benchmark, spec) -> tuple[dict, dict]:
         except (LookupError, ValueError, FileNotFoundError) as e:
             res["fa80_nieuwlaar"]["notes"].append(str(e))
     return res, blocks
-
-
-def _fa_blocks_multi(pos_parts, blank_parts) -> SegBlocks:
-    arrs_p, ids_p, arrs_b, ids_b = [], [], [], []
-    for k, q, m in pos_parts:
-        sb = fa_blocks(q, m, q, np.zeros_like(m))
-        arrs_p.append(sb.arrays["pos"]); ids_p.append(sb.block_ids["pos"] + 10_000_000 * k)
-    for k, q, m in blank_parts:
-        sb = fa_blocks(q, np.zeros_like(m), q, m)
-        arrs_b.append(sb.arrays["blank"]); ids_b.append(sb.block_ids["blank"] + 10_000_000 * k)
-    return SegBlocks("fa", {"pos": np.concatenate(arrs_p), "blank": np.concatenate(arrs_b)},
-                     {"pos": np.concatenate(ids_p), "blank": np.concatenate(ids_b)})
-
-
-def _auc_blocks_multi(pos_parts, ref, crops) -> SegBlocks:
-    ap, an, ids = [], [], []
-    for (k, q, pm), c in zip(pos_parts, crops):
-        rr = ref[c["y0"]:c["y0"] + CROP, c["x0"]:c["x0"] + CROP]
-        neg = (rr <= 40) & (np.asarray(open_array(c["path"])[14]) > 0)
-        sb = auc_blocks(q, pm, neg)
-        ap.append(sb.arrays["pos"]); an.append(sb.arrays["neg"]); ids.append(sb.block_ids["pos"] + 10_000_000 * k)
-    i = np.concatenate(ids)
-    return SegBlocks("auc", {"pos": np.concatenate(ap), "neg": np.concatenate(an)}, {"pos": i, "neg": i})
 
 
 def score_hf1447(bench: Benchmark, spec) -> tuple[dict, dict]:
