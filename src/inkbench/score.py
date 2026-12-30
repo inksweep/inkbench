@@ -340,7 +340,7 @@ def score_ir(bench: Benchmark, spec) -> tuple[dict, dict]:
     if other:
         qb = _map(inp, spec, other[0])
         if qb is not None:
-            res["ir_camera"]["blind_orientation"] = M.ir_truth_score(qb.astype(np.float32), ink, noink, valid)["auc"]
+            res["ir_camera"]["blind_orientation"] = M.ir_auc(qb, ink, noink, valid)
     return res, blocks
 
 
@@ -408,8 +408,7 @@ def score_external(bench_name: str) -> dict:
     if bench_name == "p0343p_ir":
         ink, noink, valid = ir_masks()
         for f in sorted((paths.data() / "ir_truth" / "maps").glob("*.png")):
-            out[f"ext:maps/{f.name}"] = {"343P_ir": M.ir_truth_score(read_image(f).astype(np.float32), ink, noink,
-                                                                     valid)["auc"]}
+            out[f"ext:maps/{f.name}"] = {"343P_ir": M.ir_auc(read_image(f), ink, noink, valid)}
     return out
 
 

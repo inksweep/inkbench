@@ -280,12 +280,22 @@ def ir_draws(ink: np.ndarray, valid: np.ndarray, n_perm: int = IR_N_PERM, min_sh
     return out
 
 
+def _ir_observed(p: np.ndarray, ink: np.ndarray, noink: np.ndarray, valid: np.ndarray) -> tuple[np.ndarray, float]:
+    q = ir_quantise(np.asarray(p, np.float32), valid)
+    return q, auc_u8(q[ink], q[noink])
+
+
+def ir_auc(p: np.ndarray, ink: np.ndarray, noink: np.ndarray, valid: np.ndarray) -> float:
+    """Observed IR-truth AUC for maps reported without random-placement statistics."""
+    _, obs = _ir_observed(p, ink, noink, valid)
+    return round(obs, 4)
+
+
 def ir_truth_score(p: np.ndarray, ink: np.ndarray, noink: np.ndarray, valid: np.ndarray,
                    draws: Optional[list[tuple[int, int]]] = None) -> dict:
     from scipy import ndimage
 
-    q = ir_quantise(np.asarray(p, np.float32), valid)
-    obs = auc_u8(q[ink], q[noink])
+    q, obs = _ir_observed(p, ink, noink, valid)
     draws = draws if draws is not None else ir_draws(ink, valid)
     edt = ndimage.distance_transform_edt(~ink)
     H, W = ink.shape
