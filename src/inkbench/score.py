@@ -331,11 +331,10 @@ def score_ir(bench: Benchmark, spec) -> tuple[dict, dict]:
     if q.shape != ink.shape:
         res["ir_camera"]["notes"].append(f"IR truth canvas {ink.shape} != prediction {q.shape}: not scored")
         return res, blocks
-    r = M.ir_truth_score(q.astype(np.float32), ink, noink, valid)
+    r, quantised = M.ir_truth_score_with_map(q, ink, noink, valid)
     res["ir_camera"]["per_segment"]["343P_ir"] = r["auc"]
     res["ir_camera"]["detail"] = r
-    qq = M.ir_quantise(q.astype(np.float32), valid)
-    blocks["ir_camera"].append(("343P_ir", auc_blocks(qq, ink, noink)))
+    blocks["ir_camera"].append(("343P_ir", auc_blocks(quantised, ink, noink)))
     other = [o for o in inp.orientations if o != inp.reading]
     if other:
         qb = _map(inp, spec, other[0])

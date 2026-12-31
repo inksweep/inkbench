@@ -282,6 +282,12 @@ def ir_draws(ink: np.ndarray, valid: np.ndarray, n_perm: int = IR_N_PERM, min_sh
 
 def ir_truth_score(p: np.ndarray, ink: np.ndarray, noink: np.ndarray, valid: np.ndarray,
                    draws: Optional[list[tuple[int, int]]] = None) -> dict:
+    return ir_truth_score_with_map(p, ink, noink, valid, draws)[0]
+
+
+def ir_truth_score_with_map(p: np.ndarray, ink: np.ndarray, noink: np.ndarray, valid: np.ndarray,
+                            draws: Optional[list[tuple[int, int]]] = None) -> tuple[dict, np.ndarray]:
+    """Return the IR score and the same quantised map for the spatial bootstrap."""
     from scipy import ndimage
 
     q = ir_quantise(np.asarray(p, np.float32), valid)
@@ -306,10 +312,10 @@ def ir_truth_score(p: np.ndarray, ink: np.ndarray, noink: np.ndarray, valid: np.
     nl = np.array(null)
     if not np.isfinite(nl).any():
         return dict(auc=round(obs, 4), random_mean=float("nan"), random_max=float("nan"), p=float("nan"),
-                    z=float("nan"), n_draws=len(draws))
+                    z=float("nan"), n_draws=len(draws)), q
     return dict(auc=round(obs, 4), random_mean=round(float(np.nanmean(nl)), 4),
                 random_max=round(float(np.nanmax(nl)), 4), p=float((1 + np.sum(nl >= obs)) / (len(nl) + 1)),
-                z=round(float((obs - np.nanmean(nl)) / (np.nanstd(nl) + 1e-9)), 2), n_draws=len(draws))
+                z=round(float((obs - np.nanmean(nl)) / (np.nanstd(nl) + 1e-9)), 2), n_draws=len(draws)), q
 
 
 # ----------------------------------------------------------------------------------------------- storage helpers
