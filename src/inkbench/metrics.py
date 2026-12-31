@@ -17,6 +17,7 @@ All arrays are numpy; nothing here touches the GPU.
 """
 from __future__ import annotations
 
+from operator import index
 from typing import Optional
 
 import numpy as np
@@ -280,6 +281,30 @@ def ir_draws(ink: np.ndarray, valid: np.ndarray, n_perm: int = IR_N_PERM, min_sh
     return out
 
 
+def _ir_padded_scores(q: np.ndarray, valid: np.ndarray, ys: np.ndarray, xs: np.ndarray,
+                      draws: list[tuple[int, int]]) -> Optional[tuple[np.ndarray, np.ndarray]]:
+    """Reserve bin 256 for invalid and off-canvas pixels so each draw needs just one lookup per ink pixel."""
+    # Avoid setup for short or sparse runs and bound the integer conversion inside bincount.
+    n = len(ys)
+    if len(draws) < 32 or not 1024 <= n <= 2**20 or q.size > 64 * n:
+        return None
+
+    # Pad only where translated ink can land. Keep the size arithmetic in Python integers
+    # even when the caller supplies extreme NumPy integer shifts.
+    h, w = q.shape
+    top = max(0, -int(ys.min()) - min(index(dy) for dy, _ in draws))
+    left = max(0, -int(xs.min()) - min(index(dx) for _, dx in draws))
+    rows = top + max(h, int(ys.max()) + 1 + max(index(dy) for dy, _ in draws))
+    cols = left + max(w, int(xs.max()) + 1 + max(index(dx) for _, dx in draws))
+    if 2 * rows * cols + ys.nbytes > 32 * 1024**2:
+        return None
+
+    padded = np.full((rows, cols), 256, np.uint16)
+    np.copyto(padded[top:top + h, left:left + w], q, where=valid)
+    offsets = (ys + top) * cols + xs + left
+    return padded, offsets
+
+
 def ir_truth_score(p: np.ndarray, ink: np.ndarray, noink: np.ndarray, valid: np.ndarray,
                    draws: Optional[list[tuple[int, int]]] = None) -> dict:
     from scipy import ndimage
@@ -290,19 +315,28 @@ def ir_truth_score(p: np.ndarray, ink: np.ndarray, noink: np.ndarray, valid: np.
     edt = ndimage.distance_transform_edt(~ink)
     H, W = ink.shape
     ys, xs = np.nonzero(ink)
+    lookup = _ir_padded_scores(q, valid, ys, xs, draws)
     yn, xn = np.nonzero(noink)
     qn = q[yn, xn]
     null = []
     for dy, dx in draws:
-        y2, x2 = ys + dy, xs + dx
-        ok = (y2 >= 0) & (y2 < H) & (x2 >= 0) & (x2 < W)
-        ok[ok] = valid[y2[ok], x2[ok]]
-        pos = q[y2[ok], x2[ok]]
+        dy, dx = index(dy), index(dx)
+        if lookup is not None:
+            padded, offsets = lookup
+            values = padded.ravel()[offsets + (dy * padded.shape[1] + dx)]
+            pos = np.bincount(values, minlength=257)[:256]
+        else:
+            # All larger shifts are equivalent to moving the whole canvas just out of view.
+            dy, dx = max(-H, min(H, dy)), max(-W, min(W, dx))
+            y2, x2 = ys + dy, xs + dx
+            ok = (y2 >= 0) & (y2 < H) & (x2 >= 0) & (x2 < W)
+            ok[ok] = valid[y2[ok], x2[ok]]
+            pos = hist256(q[y2[ok], x2[ok]])
         ya, xa = yn - dy, xn - dx
         inb = (ya >= 0) & (ya < H) & (xa >= 0) & (xa < W)
         far = np.ones(len(yn), bool)
         far[inb] = edt[ya[inb], xa[inb]] >= IR_NOINK_DIST
-        null.append(auc_u8(pos, qn[far]))
+        null.append(auc_hist(pos, hist256(qn[far])))
     nl = np.array(null)
     if not np.isfinite(nl).any():
         return dict(auc=round(obs, 4), random_mean=float("nan"), random_max=float("nan"), p=float("nan"),
