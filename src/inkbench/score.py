@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
+from functools import cached_property, partial
 from pathlib import Path
 from typing import Optional
 
@@ -320,8 +321,22 @@ def ir_masks() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     return (read_image(d / "truth_ink.png") > 0, read_image(d / "truth_noink.png") > 0, read_image(d / "valid.png") > 0)
 
 
-def score_ir(bench: Benchmark, spec) -> tuple[dict, dict]:
-    ink, noink, valid = ir_masks()
+class _IRTruth:
+    """One comparison uses the same masks and seeded placements for every reader."""
+
+    @cached_property
+    def masks(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        return ir_masks()
+
+    @cached_property
+    def draws(self) -> list[tuple[int, int]]:
+        ink, _, valid = self.masks
+        return M.ir_draws(ink, valid)
+
+
+def score_ir(bench: Benchmark, spec, *, truth: Optional[_IRTruth] = None) -> tuple[dict, dict]:
+    truth = truth if truth is not None else _IRTruth()
+    ink, noink, valid = truth.masks
     res = {"ir_camera": {"per_segment": {}, "notes": []}}
     blocks = {"ir_camera": []}
     inp = _input(bench, bench.segs[0])
@@ -331,7 +346,7 @@ def score_ir(bench: Benchmark, spec) -> tuple[dict, dict]:
     if q.shape != ink.shape:
         res["ir_camera"]["notes"].append(f"IR truth canvas {ink.shape} != prediction {q.shape}: not scored")
         return res, blocks
-    r = M.ir_truth_score(q.astype(np.float32), ink, noink, valid)
+    r = M.ir_truth_score(q.astype(np.float32), ink, noink, valid, draws=truth.draws)
     res["ir_camera"]["per_segment"]["343P_ir"] = r["auc"]
     res["ir_camera"]["detail"] = r
     qq = M.ir_quantise(q.astype(np.float32), valid)
@@ -340,7 +355,8 @@ def score_ir(bench: Benchmark, spec) -> tuple[dict, dict]:
     if other:
         qb = _map(inp, spec, other[0])
         if qb is not None:
-            res["ir_camera"]["blind_orientation"] = M.ir_truth_score(qb.astype(np.float32), ink, noink, valid)["auc"]
+            blind = M.ir_truth_score(qb.astype(np.float32), ink, noink, valid, draws=truth.draws)
+            res["ir_camera"]["blind_orientation"] = blind["auc"]
     return res, blocks
 
 
@@ -422,10 +438,13 @@ def score_benchmark(bench_name: str, readers: Optional[list[str]] = None, plugin
     blk_dir = paths.results() / "blocks" / bench_name
     out_dir.mkdir(parents=True, exist_ok=True)
     blk_dir.mkdir(parents=True, exist_ok=True)
+    scorer = SCORERS[bench.kind]
+    if scorer is score_ir:
+        scorer = partial(score_ir, truth=_IRTruth())
     summary = {}
     for name in readers or available_readers():
         spec = reader_spec(name, plugins)
-        res, blocks = SCORERS[bench.kind](bench, spec)
+        res, blocks = scorer(bench, spec)
         for proto, r in res.items():
             vals = [x for x in r["per_segment"].values() if x is not None and x == x]
             r["mean"] = float(np.mean(vals)) if vals else None
@@ -439,6 +458,7 @@ def score_benchmark(bench_name: str, readers: Optional[list[str]] = None, plugin
             np.savez_compressed(blk_dir / f"{name}.npz", **flat)
         summary[name] = {p: r.get("mean") for p, r in res.items()}
         LOG.info("%s %s: %s", bench_name, name, summary[name])
+    del scorer  # Release the reader masks before loading the external maps.
     ext = score_external(bench_name)
     if ext:
         (out_dir / "_external.json").write_text(json.dumps(ext, indent=1))
