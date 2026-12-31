@@ -47,17 +47,28 @@ def auc_u8(pos: np.ndarray, neg: np.ndarray) -> float:
 
 def auc_rank(pos: np.ndarray, neg: np.ndarray) -> float:
     """Tie-aware AUC of float scores."""
-    pos = np.asarray(pos, np.float64).ravel()
-    neg = np.asarray(neg, np.float64).ravel()
+    pos = np.asarray(pos).ravel()
+    neg = np.asarray(neg).ravel()
     if pos.size == 0 or neg.size == 0:
         return float("nan")
-    s = np.concatenate([pos, neg])
-    order = np.argsort(s, kind="mergesort")
-    srt = s[order]
-    _, first, counts = np.unique(srt, return_index=True, return_counts=True)
-    ranks = np.empty(s.size, np.float64)
-    ranks[order] = np.repeat(first + (counts + 1) / 2.0, counts)
-    return float((ranks[:pos.size].sum() - pos.size * (pos.size + 1) / 2.0) / (pos.size * neg.size))
+
+    # Search the larger class in sorted batches of the smaller one for locality.
+    # Sort private float64 copies so neither caller's array is reordered.
+    swapped = pos.size > neg.size
+    query, reference = (neg, pos) if swapped else (pos, neg)
+    ordered = reference.astype(np.float64)
+    ordered.sort()
+    batch = 262_144
+    twice_wins = 0
+    for start in range(0, query.size, batch):
+        values = query[start:start + batch].astype(np.float64)
+        values.sort()
+        # Left counts strict wins, right includes ties. Summing gives each tie half credit.
+        for side in ("left", "right"):
+            twice_wins += int(np.searchsorted(ordered, values, side=side).sum(dtype=np.int64))
+
+    twice_pairs = 2 * pos.size * neg.size
+    return (twice_pairs - twice_wins if swapped else twice_wins) / twice_pairs
 
 
 def auc_any(pos: np.ndarray, neg: np.ndarray) -> float:

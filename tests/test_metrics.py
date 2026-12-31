@@ -19,6 +19,28 @@ def test_auc_u8_and_rank_match_brute_force_with_ties():
     assert M.auc_rank(pos.astype(float), neg.astype(float)) == pytest.approx(want, abs=1e-12)
 
 
+def test_auc_rank_nonfinite_scores_and_reversed_views():
+    # NumPy ranks NaNs above +inf, tied with one another.
+    pos = np.array([[np.nan, 0.0], [np.inf, -np.inf]])[:, ::-1]
+    neg = np.array([np.inf, np.nan, 0.0, -0.0, -np.inf])[::-1]
+    pos.flags.writeable = neg.flags.writeable = False
+    assert M.auc_rank(pos, neg) == (4.5 + 2 + 3.5 + 0.5) / 20
+    assert M.auc_rank(neg, pos) == (20 - 10.5) / 20
+    assert np.isnan(M.auc_rank([], neg))
+    assert np.isnan(M.auc_rank(pos, []))
+
+
+def test_auc_rank_across_batches():
+    rng = np.random.default_rng(13)
+    pos = rng.integers(0, 80, 300_001, dtype=np.uint8)
+    neg = rng.integers(20, 140, 310_003, dtype=np.uint8)
+    p, n = pos.astype(np.float32), neg.astype(float)
+    assert M.auc_rank(p, n) == M.auc_u8(pos, neg)
+    assert M.auc_rank(n, p) == M.auc_u8(neg, pos)
+    np.testing.assert_array_equal(p, pos)
+    np.testing.assert_array_equal(n, neg)
+
+
 def test_auc_russo_is_deterministic_and_close_to_full():
     rng = np.random.default_rng(2)
     pos = rng.integers(60, 256, 500_000).astype(np.uint8)
