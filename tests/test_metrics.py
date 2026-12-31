@@ -62,6 +62,37 @@ def test_hp_score_perfect_and_null():
     assert abs(M.hp_score(key, other, valid)["hp_r"]) < 0.1
 
 
+def test_ir_quantise_scales_in_blocks_with_global_percentiles(monkeypatch):
+    rng = np.random.default_rng(12)
+    p = rng.random((1025, 1024), dtype=np.float32)[:, ::-1]
+    valid = p < 0.9
+    p[-1] *= 0.1
+    p.setflags(write=False)
+    valid.setflags(write=False)
+    lo, hi = np.percentile(p[valid], [0.1, 99.9])
+    expected = np.clip((p - lo) / (hi - lo + 1e-9) * 255, 0, 255).astype(np.uint8)
+
+    sizes = []
+    clip = np.clip
+
+    def record_clip(a, *args, **kwargs):
+        sizes.append(a.size)
+        return clip(a, *args, **kwargs)
+
+    monkeypatch.setattr(np, "clip", record_clip)
+    np.testing.assert_array_equal(M.ir_quantise(p, valid), expected, strict=True)
+    assert max(sizes) <= 2**20
+
+
+def test_ir_quantise_preserves_input_when_selection_is_a_view():
+    p = np.arange(24, dtype=np.float64).reshape(4, 6)[::-1].copy()
+    original = p.copy()
+    lo, hi = np.percentile(p, [0.1, 99.9])
+    expected = np.clip((p - lo) / (hi - lo + 1e-9) * 255, 0, 255).astype(np.uint8)
+    np.testing.assert_array_equal(M.ir_quantise(p, np.s_[:]), expected, strict=True)
+    np.testing.assert_array_equal(p, original)
+
+
 def test_ir_truth_score_separates_planted_letters():
     rng = np.random.default_rng(5)
     H, W = 400, 300

@@ -254,8 +254,22 @@ IR_N_PERM, IR_MIN_SHIFT, IR_SEED, IR_NOINK_DIST = 2000, 250, 0, 12
 
 
 def ir_quantise(p: np.ndarray, valid: np.ndarray) -> np.ndarray:
-    lo, hi = np.percentile(p[valid], [0.1, 99.9])
-    return np.clip((p - lo) / (hi - lo + 1e-9) * 255, 0, 255).astype(np.uint8)
+    # Boolean indexing makes a private copy that percentile can partition in place. A slice can alias p.
+    private_sample = isinstance(valid, np.ndarray) and valid.dtype == bool
+    lo, hi = np.percentile(p[valid], [0.1, 99.9], overwrite_input=private_sample)
+
+    def quantise(block):
+        return np.clip((block - lo) / (hi - lo + 1e-9) * 255, 0, 255).astype(np.uint8)
+
+    # Use the same global limits for every pixel, including those outside the mask.
+    block_pixels = 1024 ** 2
+    if p.ndim != 2 or p.size <= block_pixels:
+        return quantise(p)
+    rows = max(1, block_pixels // p.shape[1])
+    out = np.empty(p.shape, np.uint8)
+    for start in range(0, len(p), rows):
+        out[start:start + rows] = quantise(p[start:start + rows])
+    return out
 
 
 def ir_draws(ink: np.ndarray, valid: np.ndarray, n_perm: int = IR_N_PERM, min_shift: int = IR_MIN_SHIFT,
