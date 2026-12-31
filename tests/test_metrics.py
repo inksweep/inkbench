@@ -99,3 +99,40 @@ def test_auc_nieuwlaar_matches_rank_auc_below_the_cap():
     ink = s > 0.8
     noink = s < 0.3
     assert M.auc_nieuwlaar(ink, noink, s + rng.normal(0, 0.1, s.shape)) > 0.9
+
+
+@pytest.mark.parametrize("shape", [(9, 11), (10, 12), (41, 40)])
+def test_ir_draws_match_pixel_counts(shape):
+    # Four out of five is enough. Count off-canvas pixels and holes as misses.
+    h, w = shape
+    y, x = np.indices(shape)
+    valid = ((3 * y + x) % 7 != 0)[:, ::-1]
+    ink = np.zeros(shape, bool)
+    ink[h // 2, w // 2 - 2:w // 2 + 3] = True
+    pixels = list(zip(*np.nonzero(ink)))
+    rng = np.random.default_rng(11)
+    expected = []
+    for _ in range(500):
+        dy, dx = rng.integers(-h // 2, h // 2), rng.integers(-w // 2, w // 2)
+        if dy * dy + dx * dx < 4:
+            continue
+        if sum(0 <= i + dy < h and 0 <= j + dx < w and valid[i + dy, j + dx] for i, j in pixels) >= 4:
+            expected.append((dy, dx))
+    assert len(expected) >= 50
+    assert M.ir_draws(ink, valid, n_perm=50, min_shift=2, seed=11) == expected[:50]
+
+
+def test_ir_draws_reuse_validity_mask():
+    reads = 0
+
+    class Valid(np.ndarray):
+        def __getitem__(self, key):
+            nonlocal reads
+            reads += 1
+            return super().__getitem__(key)
+
+    ink = np.zeros((100, 80), bool)
+    ink[40:60, 30:50] = True
+    valid = np.ones_like(ink).view(Valid)
+    assert len(M.ir_draws(ink, valid, n_perm=50, min_shift=10)) == 50
+    assert reads <= 1

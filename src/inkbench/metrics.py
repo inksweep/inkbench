@@ -264,16 +264,31 @@ def ir_draws(ink: np.ndarray, valid: np.ndarray, n_perm: int = IR_N_PERM, min_sh
     H, W = ink.shape
     ys, xs = np.nonzero(ink)
     n = len(ys)
+    # A false border turns off-canvas hits into ordinary misses. The most negative
+    # shift is -ceil(size / 2), so the extra pixel for odd sizes goes on the left/top.
+    # Limit the padded mask to 32 MiB and skip it for ink covering less than 1/64.
+    flat = None
+    if valid.shape == ink.shape and H * W <= min(8 * 1024**2, 64 * n):
+        y0, x0 = (H + 1) // 2, (W + 1) // 2
+        padded = np.zeros((2 * H, 2 * W), bool)
+        padded[y0:y0 + H, x0:x0 + W] = valid
+        flat = padded.ravel()
+        offsets = (ys + y0) * (2 * W) + xs + x0
+
     rng = np.random.default_rng(seed)
     out: list[tuple[int, int]] = []
     for _ in range(200_000):
         dy, dx = int(rng.integers(-H // 2, H // 2)), int(rng.integers(-W // 2, W // 2))
         if dy * dy + dx * dx < min_shift ** 2:
             continue
-        y2, x2 = ys + dy, xs + dx
-        ok = (y2 >= 0) & (y2 < H) & (x2 >= 0) & (x2 < W)
-        ok[ok] = valid[y2[ok], x2[ok]]
-        if ok.sum() >= 0.8 * n:
+        if flat is not None:
+            hits = np.count_nonzero(flat[offsets + (dy * (2 * W) + dx)])
+        else:
+            y2, x2 = ys + dy, xs + dx
+            ok = (y2 >= 0) & (y2 < H) & (x2 >= 0) & (x2 < W)
+            ok[ok] = valid[y2[ok], x2[ok]]
+            hits = ok.sum()
+        if hits >= 0.8 * n:
             out.append((dy, dx))
         if len(out) == n_perm:
             break
