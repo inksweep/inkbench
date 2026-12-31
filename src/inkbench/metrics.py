@@ -280,14 +280,30 @@ def ir_draws(ink: np.ndarray, valid: np.ndarray, n_perm: int = IR_N_PERM, min_sh
     return out
 
 
+def _ir_near_ink(ink: np.ndarray) -> np.ndarray:
+    """Pixels strictly closer than IR_NOINK_DIST to ink on the original canvas."""
+    import cv2
+
+    r = IR_NOINK_DIST
+    if not ink.any():
+        # With no ink, SciPy's distance transform measures from (-1, 0).
+        near = np.zeros_like(ink)
+        y, x = np.ogrid[:min(r, ink.shape[0]), :min(r, ink.shape[1])]
+        near[:r, :r] = (y + 1) ** 2 + x ** 2 < r ** 2
+        return near
+
+    # A pixel exactly r away remains eligible as a negative.
+    y, x = np.ogrid[1-r:r, 1-r:r]
+    disk = (y ** 2 + x ** 2 < r ** 2).astype(np.uint8)
+    return cv2.dilate(ink.view(np.uint8), disk, borderType=cv2.BORDER_CONSTANT, borderValue=0).view(bool)
+
+
 def ir_truth_score(p: np.ndarray, ink: np.ndarray, noink: np.ndarray, valid: np.ndarray,
                    draws: Optional[list[tuple[int, int]]] = None) -> dict:
-    from scipy import ndimage
-
     q = ir_quantise(np.asarray(p, np.float32), valid)
     obs = auc_u8(q[ink], q[noink])
     draws = draws if draws is not None else ir_draws(ink, valid)
-    edt = ndimage.distance_transform_edt(~ink)
+    near = _ir_near_ink(ink)
     H, W = ink.shape
     ys, xs = np.nonzero(ink)
     yn, xn = np.nonzero(noink)
@@ -301,7 +317,7 @@ def ir_truth_score(p: np.ndarray, ink: np.ndarray, noink: np.ndarray, valid: np.
         ya, xa = yn - dy, xn - dx
         inb = (ya >= 0) & (ya < H) & (xa >= 0) & (xa < W)
         far = np.ones(len(yn), bool)
-        far[inb] = edt[ya[inb], xa[inb]] >= IR_NOINK_DIST
+        far[inb] = ~near[ya[inb], xa[inb]]
         null.append(auc_u8(pos, qn[far]))
     nl = np.array(null)
     if not np.isfinite(nl).any():
