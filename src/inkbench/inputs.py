@@ -54,12 +54,26 @@ def area_resize_torch(img: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
 
 
 def _window_sums(a: np.ndarray, size: int, step: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    cs = np.pad(np.cumsum(np.cumsum(a.astype(np.int64), 0), 1), ((1, 0), (1, 0)))
     ys = np.arange(0, a.shape[0] - size + 1, step)
     xs = np.arange(0, a.shape[1] - size + 1, step)
     Y, X = np.meshgrid(ys, xs, indexing="ij")
-    s = cs[Y + size, X + size] - cs[Y, X + size] - cs[Y + size, X] + cs[Y, X]
-    return s, Y, X
+    if not Y.size:
+        return np.empty(Y.shape, dtype=np.int64), Y, X
+
+    # Split at every window boundary so overlapping windows share the same strips.
+    edges, indices = np.unique(np.concatenate((ys, ys + size)), return_inverse=True)
+    starts, stops = np.split(indices, 2)
+    prefix = np.zeros((len(edges), len(xs)), dtype=np.int64)
+    row = np.zeros(a.shape[1] + 1, dtype=np.int64)
+    for i, (top, bottom) in enumerate(zip(edges, edges[1:]), 1):
+        # Sum the strip by column, then take horizontal window sums from one prefix row.
+        a[top:bottom].sum(axis=0, dtype=np.int64, out=row[1:])
+        np.cumsum(row, out=row)
+        prefix[i] = row[xs + size] - row[xs]
+
+    # Only the sampled columns and row boundaries need vertical prefix sums.
+    np.cumsum(prefix, axis=0, out=prefix)
+    return prefix[stops] - prefix[starts], Y, X
 
 
 def pick_crops(valid: np.ndarray, score: np.ndarray, crop: int = CROP, step: int = 256, n: int = 2) -> list[list[int]]:
