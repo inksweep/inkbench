@@ -287,22 +287,37 @@ def ir_truth_score(p: np.ndarray, ink: np.ndarray, noink: np.ndarray, valid: np.
     q = ir_quantise(np.asarray(p, np.float32), valid)
     obs = auc_u8(q[ink], q[noink])
     draws = draws if draws is not None else ir_draws(ink, valid)
-    edt = ndimage.distance_transform_edt(~ink)
+    near = ndimage.distance_transform_edt(~ink) < IR_NOINK_DIST
     H, W = ink.shape
     ys, xs = np.nonzero(ink)
-    yn, xn = np.nonzero(noink)
-    qn = q[yn, xn]
+    # Translate the smaller set. On 343P the exclusion region is much smaller than the negatives.
+    subtract = np.count_nonzero(near) < np.count_nonzero(noink)
+    if subtract:
+        ye, xe = np.nonzero(near)
+        total = hist256(q[noink])
+    else:
+        yn, xn = np.nonzero(noink)
+        qn = q[yn, xn]
     null = []
     for dy, dx in draws:
         y2, x2 = ys + dy, xs + dx
         ok = (y2 >= 0) & (y2 < H) & (x2 >= 0) & (x2 < W)
         ok[ok] = valid[y2[ok], x2[ok]]
         pos = q[y2[ok], x2[ok]]
-        ya, xa = yn - dy, xn - dx
-        inb = (ya >= 0) & (ya < H) & (xa >= 0) & (xa < W)
-        far = np.ones(len(yn), bool)
-        far[inb] = edt[ya[inb], xa[inb]] >= IR_NOINK_DIST
-        null.append(auc_u8(pos, qn[far]))
+        if subtract:
+            # Only remove the overlap with the original negatives. Pixels whose inverse shift
+            # lands outside the canvas stay in the total, just as in the direct lookup below.
+            ya, xa = ye + dy, xe + dx
+            inb = (ya >= 0) & (ya < H) & (xa >= 0) & (xa < W)
+            inb[inb] = noink[ya[inb], xa[inb]]
+            neg = total - hist256(q[ya[inb], xa[inb]])
+        else:
+            ya, xa = yn - dy, xn - dx
+            inb = (ya >= 0) & (ya < H) & (xa >= 0) & (xa < W)
+            far = np.ones(len(yn), bool)
+            far[inb] = ~near[ya[inb], xa[inb]]
+            neg = hist256(qn[far])
+        null.append(auc_hist(hist256(pos), neg))
     nl = np.array(null)
     if not np.isfinite(nl).any():
         return dict(auc=round(obs, 4), random_mean=float("nan"), random_max=float("nan"), p=float("nan"),

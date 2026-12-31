@@ -79,6 +79,56 @@ def test_ir_truth_score_separates_planted_letters():
     assert r["auc"] > 0.95 and r["random_max"] < r["auc"] and r["p"] == pytest.approx(1 / 51)
 
 
+@pytest.mark.parametrize("sparse", [False, True])
+def test_ir_shifted_negatives_match_inverse_lookup(sparse, monkeypatch):
+    y, x = np.indices((48, 64))
+    ink = (y == 4) & (x == 5)
+    valid = (y != 12) & (x != 36)
+    noink = valid & ((y - 4) ** 2 + (x - 5) ** 2 >= 12 ** 2)
+    if sparse:
+        noink &= y == 4
+    p = (x + y) % 5  # ties
+    q = M.ir_quantise(p.astype(np.float32), valid)
+    draws = [(0, 0), (0, 23), (14, 26), (-3, 56), (0, 31), (48, 0)]
+    histograms = []
+    auc_hist = M.auc_hist
+
+    def capture(hp, hn):
+        histograms.append(hn)
+        return auc_hist(hp, hn)
+
+    monkeypatch.setattr(M, "auc_hist", capture)
+    result = M.ir_truth_score(p, ink, noink, valid, draws=draws)
+    assert result["n_draws"] == len(draws)
+    assert len(histograms) == 1 + len(draws)
+    for (dy, dx), hist in zip(draws, histograms[1:]):
+        # Outside the original canvas there is no exclusion, even close to the shifted ink.
+        yy, xx = y - dy, x - dx
+        inside = (yy >= 0) & (yy < 48) & (xx >= 0) & (xx < 64)
+        far = (yy - 4) ** 2 + (xx - 5) ** 2 >= 12 ** 2
+        np.testing.assert_array_equal(hist, M.hist256(q[noink & (~inside | far)]))
+
+
+def test_ir_does_not_recount_dense_negatives_for_each_draw(monkeypatch):
+    ink = np.zeros((80, 100), bool)
+    ink[40, 50] = True
+    valid = np.ones_like(ink)
+    noink = ~ink
+    sizes = []
+    hist256 = M.hist256
+
+    def count(values):
+        sizes.append(values.size)
+        return hist256(values)
+
+    monkeypatch.setattr(M, "hist256", count)
+    draws = [(0, dx) for dx in range(1, 9)]
+    result = M.ir_truth_score(np.ones(ink.shape), ink, noink, valid, draws=draws)
+    assert result["random_mean"] == result["auc"] == 0.5
+    # A single letter can exclude at most a 23 x 23 window at each placement.
+    assert sum(n > 23 ** 2 for n in sizes) <= 2
+
+
 def test_reference_storage():
     p = np.array([0.0, 0.4999, 0.5, 1.0, 1.2], np.float32)
     assert M.to_reference_u8(p, "u8_floor").tolist() == [0, 127, 127, 255, 255]
