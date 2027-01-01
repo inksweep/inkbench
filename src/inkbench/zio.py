@@ -53,12 +53,27 @@ def valid_mid(vol: Any) -> np.ndarray:
     return np.asarray(vol[vol.shape[0] // 2]) > 0
 
 
+_VALID_TILE_BYTES = 64 << 20
+
+
 def valid_max(vol: Any, step: int = 1024) -> np.ndarray:
-    """Nieuwlaar's rule: any layer has data."""
+    """Nieuwlaar's rule: any layer has data. Target 64 MiB per decoded tile."""
     d, h, w = vol.shape
     out = np.zeros((h, w), bool)
+    grid = getattr(vol, "shards", None) or getattr(vol, "chunks", None)
+    unit = grid[2] if grid else 1
+    itemsize = np.dtype(getattr(vol, "dtype", np.uint8)).itemsize
+    span = max(1, w)  # Even at zero width, reduce once per strip so an empty depth still raises.
     for y in range(0, h, step):
-        out[y:y + step] = np.asarray(vol[:, y:y + step, :]).max(0) > 0
+        rows = slice(y, y + step)
+        col_bytes = d * min(step, h - y) * itemsize
+        width = span
+        if w * col_bytes > _VALID_TILE_BYTES:
+            # Avoid splitting a chunk or shard across reads, even if one exceeds the target.
+            width = max(1, _VALID_TILE_BYTES // (unit * col_bytes)) * unit
+        for x in range(0, span, width):
+            cols = slice(x, x + width)
+            out[rows, cols] = np.asarray(vol[:, rows, cols]).max(0) > 0
     return out
 
 
