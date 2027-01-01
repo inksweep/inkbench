@@ -62,3 +62,50 @@ def _centroid(img):
     v = np.nan_to_num(img).astype(np.float64)
     ys, xs = np.indices(v.shape)
     return (ys * v).sum() / v.sum(), (xs * v).sum() / v.sum()
+
+
+@pytest.mark.parametrize("route", ["exact", "compat"])
+def test_fine_labels_and_cache(seg, route):
+    import zarr
+
+    r = SegmentRefs(seg)
+    volume = "20990101000002"
+    r.meta["labels"] = {"human": {"volume": volume, "date": "test"}}
+    base = seg / "labels" / "human" / "test"
+    # Two disjoint stripes can cover a coarse pixel together even if neither wins alone.
+    h, w = FINE.canvas_shape
+    x = np.arange(w) % 3
+    supervision = np.broadcast_to(x == 0, (h, w))
+    validation = np.broadcast_to(x == 1, (h, w))
+    ink = np.where(supervision, 7, -1).astype(np.int8)
+    for name, a in (("inklabels", ink), ("supervision", supervision), ("validation", validation)):
+        zarr.open_array(str(base / f"{name}.zarr"), mode="w", shape=a.shape, dtype=a.dtype, zarr_format=2)[:] = a
+
+    labels = r.labels(route)
+    assert set(labels) == {"inklabels", "ink_frac", "supervision", "validation", "union_fine"}
+    expected = r._to_canvas(supervision | validation, volume, route, "mask")
+    np.testing.assert_array_equal(labels["union_fine"], expected, strict=True)
+    assert np.any(expected & ~(labels["supervision"] | labels["validation"]))
+    np.testing.assert_array_equal(labels["inklabels"], labels["supervision"], strict=True)
+    frac = r._to_canvas(supervision.astype(np.float32), volume, route, "map")
+    np.testing.assert_array_equal(labels["ink_frac"], np.nan_to_num(frac), strict=True)
+
+    assert (seg / f"labels_{route}.npz").is_file()
+    cached = r.labels(route)
+    for name, a in labels.items():
+        np.testing.assert_array_equal(cached[name], a, strict=True)
+
+
+def test_partial_labels_on_native_grid(seg):
+    import zarr
+
+    r = SegmentRefs(seg)
+    volume = r.meta["coarse_volume"]
+    r.meta["labels"] = {"human": {"volume": volume, "date": "test"}}
+    base = seg / "labels" / "human" / "test"
+    a = np.zeros((2, *r.shape), np.int8)
+    a[0, 10, 20], a[1, 30, 40] = 1, 2
+    zarr.open_array(str(base / "validation.zarr"), mode="w", shape=a.shape, dtype=a.dtype, zarr_format=2)[:] = a
+    labels = r.labels()
+    assert set(labels) == {"validation"}
+    np.testing.assert_array_equal(labels["validation"], a.max(0) > 0, strict=True)

@@ -104,18 +104,24 @@ class SegmentRefs:
         if cache.is_file():
             z = np.load(cache)
             return {k: z[k] for k in z.files}
-        out, fine = {}, {}
+        out = {}
+        supervision = None
         for name in ("inklabels", "supervision", "validation"):
             p = base / f"{name}.zarr"
             if not p.exists():
                 continue
-            a = read_2d(p)
-            fine[name] = a > 0
-            out[name] = self._to_canvas(a, rec["volume"], route, "mask")
+            mask = read_2d(p) > 0
+            out[name] = self._to_canvas(mask, rec["volume"], route, "mask")
             if name == "inklabels":
-                frac = self._to_canvas((a > 0).astype(np.float32), rec["volume"], route, "map")
-                out["ink_frac"] = np.nan_to_num(frac).astype(np.float32)
-        if "supervision" in fine and "validation" in fine:      # Reader v2's 0009B rule: union first, then resize
-            out["union_fine"] = self._to_canvas(fine["supervision"] | fine["validation"], rec["volume"], route, "mask")
+                frac = self._to_canvas(mask.astype(np.float32), rec["volume"], route, "map")
+                out["ink_frac"] = np.nan_to_num(frac, copy=False)
+            elif name == "supervision":
+                supervision = mask
+            elif supervision is not None:
+                # Reader v2's 0009B rule: union on the fine grid before resizing.
+                mask = supervision | mask
+                supervision = None
+                out["union_fine"] = self._to_canvas(mask, rec["volume"], route, "mask")
+            del mask  # Only supervision needs to survive the next read.
         atomic_savez(cache, **out)
         return out
