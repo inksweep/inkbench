@@ -23,11 +23,21 @@ import numpy as np
 
 
 # ----------------------------------------------------------------------------------------------- AUC
+_HIST_BLOCK = 1 << 20
+
+
 def hist256(values: np.ndarray) -> np.ndarray:
     v = np.asarray(values)
     if v.dtype != np.uint8:
         raise TypeError(f"hist256 needs uint8, got {v.dtype}")
-    return np.bincount(v.ravel(), minlength=256).astype(np.float64)
+    # bincount converts its input to native integers (8 bytes each on 64-bit hosts).
+    # Visit large views in memory order so ravel need not copy the entire array either.
+    if v.size <= _HIST_BLOCK:
+        return np.bincount(v.ravel(), minlength=256).astype(np.float64)
+    counts = np.zeros(256, np.int64)
+    for chunk in np.nditer(v, flags=["external_loop", "buffered"], buffersize=_HIST_BLOCK):
+        counts += np.bincount(chunk, minlength=256)
+    return counts.astype(np.float64)
 
 
 def auc_hist(hp: np.ndarray, hn: np.ndarray) -> float:
@@ -145,10 +155,41 @@ NATIVE_LO_FRAC, NATIVE_HI_PCT, NATIVE_HI_MIN = 0.25, 85, 128
 NATIVE_FP_COMP_MIN_PX, NATIVE_FP_RECALL_FRAC, NATIVE_FP_TEACHER_RECALL = 1597, 0.10, 0.80
 
 
+def _native78_histogram(teacher_u8: np.ndarray, valid: np.ndarray) -> np.ndarray:
+    """Count positive, valid teacher pixels without gathering the whole foreground."""
+    import cv2
+
+    counts = np.zeros(256, np.int64)
+    # Keep both views aligned and contiguous even for reversed or broadcast inputs.
+    chunks = np.nditer([teacher_u8, valid], flags=["external_loop", "buffered"],
+                       op_flags=["readonly", "contig"], buffersize=_HIST_BLOCK)
+    for values, keep in chunks:
+        mask = keep.view(np.uint8)
+        n = cv2.countNonZero(mask)
+        if not n:
+            continue
+        if n == keep.size:
+            mask = None
+        elif n * 32 < keep.size:  # A small gather is faster than a masked histogram on sparse blocks.
+            values = values[keep]
+            mask = None
+        # calcHist returns float32. Each block fits exactly, but the total may exceed 2**24.
+        hist = cv2.calcHist([values], [0], mask, [256], [0, 256])
+        counts += hist.ravel().astype(np.int64)
+    counts[0] = 0
+    return counts.astype(np.float64)
+
+
 def native78_thresholds(teacher_u8: np.ndarray, valid: np.ndarray) -> tuple[int, int]:
     """lo = smallest uint8 value holding >= 25 % of the domain; hi = max(128, P85). Domain = valid & teacher > 0."""
-    vals = teacher_u8[valid & (teacher_u8 > 0)]
-    cdf = np.cumsum(np.bincount(vals, minlength=256).astype(np.float64)) / max(vals.size, 1)
+    if (type(teacher_u8) is np.ndarray and teacher_u8.dtype == np.uint8 and teacher_u8.ndim == 2
+            and teacher_u8.size > _HIST_BLOCK and type(valid) is np.ndarray
+            and valid.dtype == bool and valid.shape == teacher_u8.shape):
+        hist = _native78_histogram(teacher_u8, valid)
+    else:
+        vals = teacher_u8[valid & (teacher_u8 > 0)]
+        hist = hist256(vals) if vals.dtype == np.uint8 else np.bincount(vals, minlength=256).astype(np.float64)
+    cdf = np.cumsum(hist) / max(hist.sum(), 1)
     lo = int(np.searchsorted(cdf, NATIVE_LO_FRAC))
     hi = max(NATIVE_HI_MIN, int(np.searchsorted(cdf, NATIVE_HI_PCT / 100.0)))
     return lo, hi

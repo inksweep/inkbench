@@ -10,6 +10,77 @@ def brute_auc(pos, neg):
     return float(((pos > neg) + 0.5 * (pos == neg)).mean())
 
 
+def test_hist256_empty_scalar_and_dtype():
+    np.testing.assert_array_equal(M.hist256(np.empty((3, 0), np.uint8)), np.zeros(256), strict=True)
+    assert M.hist256(np.uint8(255))[255] == 1
+    with pytest.raises(TypeError, match="needs uint8"):
+        M.hist256(np.array([1], np.int16))
+
+
+def test_hist256_noncontiguous_views_and_ties():
+    a = np.random.default_rng(8).integers(0, 256, (1025, 2050), dtype=np.uint8)
+    a.flags.writeable = False
+    for view in (a.T, a[::-1, ::2]):
+        want = np.bincount(view.ravel(), minlength=256).astype(np.float64)
+        np.testing.assert_array_equal(M.hist256(view), want, strict=True)
+    assert M.auc_u8(a.T, a[::-1]) == 0.5
+
+
+def test_hist256_large_single_bin(monkeypatch):
+    # An odd count past float32 precision, with a short final block.
+    n = 2**24 + 1
+    values = np.broadcast_to(np.uint8(173), (n,))
+    sizes = []
+    bincount = np.bincount
+
+    def track(chunk, **kwargs):
+        sizes.append(chunk.size)
+        return bincount(chunk, **kwargs)
+
+    monkeypatch.setattr(np, "bincount", track)
+    hist = M.hist256(values)
+    assert hist[173] == hist.sum() == n
+    assert max(sizes) <= 2**20
+
+
+def test_native78_thresholds_bound_the_foreground_selection(monkeypatch):
+    import cv2
+
+    # A read-only, zero-stride view with an odd count beyond float32 precision.
+    teacher = np.broadcast_to(np.uint8(173), (4097, 4097))
+    valid = np.broadcast_to(True, teacher.shape)
+    sizes = []
+    calc_hist = cv2.calcHist
+
+    def track(images, *args):
+        sizes.append(images[0].size)
+        return calc_hist(images, *args)
+
+    monkeypatch.setattr(cv2, "calcHist", track)
+    assert M.native78_thresholds(teacher, valid) == (173, 173)
+    assert sum(sizes) == teacher.size
+    assert max(sizes) <= 2**20
+    assert M._native78_histogram(teacher, valid)[173] == teacher.size
+
+
+def test_native78_thresholds_at_both_percentile_boundaries():
+    # Exactly 5/20 at or below 4 and 17/20 at or below 162. Ignore valid zeros and invalid 255s.
+    row = np.array([0] + [4] * 5 + [162] * 12 + [222] * 3 + [255], np.uint8)
+    teacher = np.broadcast_to(row, (48001, row.size))
+    valid = np.full(teacher.shape, 254, np.uint8).view(bool)
+    valid[:, -1] = False
+    assert M.native78_thresholds(teacher.T, valid.T) == (4, 162)
+    valid[1:] = False
+    assert M.native78_thresholds(teacher[::-1], valid[::-1]) == (4, 162)
+    valid[:, 1:] = False
+    assert M.native78_thresholds(teacher, valid) == (256, 256)
+
+
+def test_native78_thresholds_retains_wider_integer_bins():
+    teacher = np.array([0, 1, 2, 3, 300], np.uint16)
+    assert M.native78_thresholds(teacher, np.ones_like(teacher, bool)) == (1, 300)
+
+
 def test_auc_u8_and_rank_match_brute_force_with_ties():
     rng = np.random.default_rng(1)
     pos = rng.integers(0, 40, 300).astype(np.uint8) + 10
