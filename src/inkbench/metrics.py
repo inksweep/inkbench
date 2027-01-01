@@ -102,12 +102,19 @@ def auc_nieuwlaar(ink: np.ndarray, noink: np.ndarray, score: np.ndarray, max_n: 
     """``native_bench.roc_auc(ink[sel], p[sel])`` with ``sel = ink | noink``: tie-aware ranks, the selection (row-major
     order) subsampled to 20 M pixels with seed 20260803 when larger."""
     sel = ink | noink
+    if _can_use_masked_hist(score, ink, noink) and (score.size <= max_n or np.count_nonzero(sel) <= max_n):
+        # Every ink pixel is selected. Reuse the union for negatives so overlaps count only as ink.
+        np.logical_xor(sel, ink, out=sel)
+        return auc_hist(_masked_hist(score, ink), _masked_hist(score, sel))
+
     y = ink[sel].ravel()
-    s = np.asarray(score)[sel].ravel().astype(np.float64)
+    s = np.asarray(score)[sel].ravel()
+    del sel
     if y.size > max_n:
         idx = np.random.default_rng(seed).choice(y.size, size=max_n, replace=False)
         y, s = y[idx], s[idx]
-    return auc_rank(s[y], s[~y])
+        del idx  # The 20 M-pixel draw alone uses 160 MB of indices.
+    return auc_any(s[y], s[~y])
 
 
 # ----------------------------------------------------------------------------------------------- operating points
@@ -188,6 +195,32 @@ def nieuwlaar_fp_control(ink_teacher_u8: np.ndarray, ink_valid: np.ndarray, ink_
                 blank_flagged_valid_frac=float((np.asarray(blank_pred)[blank_valid] >= theta).mean()))
 
 
+def _can_use_masked_hist(score: np.ndarray, ink: np.ndarray, noink: np.ndarray) -> bool:
+    return (type(score) is np.ndarray and score.dtype == np.uint8 and score.ndim > 0 and score.size > 0
+            and type(ink) is np.ndarray and type(noink) is np.ndarray and ink.dtype == noink.dtype == bool
+            and score.shape == ink.shape == noink.shape)
+
+
+def _masked_hist(score: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """Count selected uint8 scores with bounded scratch space, including sparse masks."""
+    import cv2
+
+    counts = np.zeros(256, np.int64)
+    # Keep score and mask aligned even for strided views. Each block's float32 counts are exact.
+    chunks = np.nditer([score, mask], flags=["external_loop", "buffered"],
+                       op_flags=["readonly", "contig"], buffersize=1 << 20)
+    for values, keep in chunks:
+        mask = keep.view(np.uint8)
+        n = cv2.countNonZero(mask)
+        if not n:
+            continue
+        if n * 32 < keep.size:  # A small gather beats a masked histogram on sparse blocks.
+            values, mask = values[keep], None
+        hist = cv2.calcHist([values], [0], mask, [256], [0, 256])
+        counts += hist.ravel().astype(np.int64)
+    return counts
+
+
 def misregistration_auc(score: np.ndarray, ink: np.ndarray, noink: np.ndarray, valid: np.ndarray,
                         shift_px: int = 214) -> dict:
     """Nieuwlaar's control: classes shifted ~2 mm or rotated 90 degrees must collapse toward 0.5."""
@@ -200,7 +233,14 @@ def misregistration_auc(score: np.ndarray, ink: np.ndarray, noink: np.ndarray, v
     for name, tf in tfs.items():
         it = tf(ink) & valid
         nt = tf(noink) & valid & ~it
-        out[name] = auc_any(score[it], score[nt]) if it.sum() >= 1000 and nt.sum() >= 1000 else float("nan")
+        if _can_use_masked_hist(score, it, nt):
+            if np.count_nonzero(it) >= 1000 and np.count_nonzero(nt) >= 1000:
+                out[name] = auc_hist(_masked_hist(score, it), _masked_hist(score, nt))
+            else:
+                out[name] = float("nan")
+        else:
+            out[name] = auc_any(score[it], score[nt]) if it.sum() >= 1000 and nt.sum() >= 1000 else float("nan")
+        del it, nt  # Release both masks before transforming the next pair.
     vals = [v for v in out.values() if v == v]
     out["max"] = max(vals) if vals else float("nan")
     return out

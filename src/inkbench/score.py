@@ -157,11 +157,16 @@ def score_human_map(bench: Benchmark, spec) -> tuple[dict, dict]:
     return res, blocks
 
 
+def _nieuwlaar_ranks(q: np.ndarray, spec) -> np.ndarray:
+    """AUC only needs the ordering and ties, including both flat tails of label smoothing."""
+    return np.clip(q, 64, 192) if spec.calibration == "label_smoothing_0.5" else q
+
+
 def _nieuwlaar_scores(q: np.ndarray, spec) -> tuple[np.ndarray, np.ndarray]:
     """(scores as native_bench reads them, uint8 with the same ranking for the blocks): the ``(v - 64) / 128`` rescale
     applies only to label-smoothed (villa-family) maps; probability maps are used as they are."""
     if spec.calibration == "label_smoothing_0.5":
-        return M.nieuwlaar_pred(q), np.clip(q, 64, 192).astype(np.uint8)
+        return M.nieuwlaar_pred(q), _nieuwlaar_ranks(q, spec)
     return q.astype(np.float32) / 255.0, q
 
 
@@ -177,7 +182,7 @@ def score_native78(bench: Benchmark, spec) -> tuple[dict, dict]:
             continue
         r = SegmentRefs(local_segment(seg))
         v = r.valid_max
-        p, qb = _nieuwlaar_scores(q, spec)
+        qb = _nieuwlaar_ranks(q, spec)
         for proto in bench.protocols:
             route = proto.rpartition("_")[2]
             try:
@@ -189,8 +194,8 @@ def score_native78(bench: Benchmark, spec) -> tuple[dict, dict]:
                 continue
             t8 = np.rint(np.nan_to_num(t)).clip(0, 255).astype(np.uint8)
             ink, noink, lo, hi = M.native78_classes(t8, v)
-            res[proto]["per_segment"][seg.tag] = M.auc_nieuwlaar(ink, noink, p)
-            res[proto]["misreg_max"][seg.tag] = M.misregistration_auc(p, ink, noink, v)["max"]
+            res[proto]["per_segment"][seg.tag] = M.auc_nieuwlaar(ink, noink, qb)
+            res[proto]["misreg_max"][seg.tag] = M.misregistration_auc(qb, ink, noink, v)["max"]
             blocks[proto].append((seg.tag, auc_blocks(qb, ink, noink)))
     return res, blocks
 
