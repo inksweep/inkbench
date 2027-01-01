@@ -58,6 +58,26 @@ def test_canvas_check_and_routes(seg):
     np.testing.assert_array_equal(r.teacher("canon", "exact"), exact)   # read back from the cache
 
 
+def test_teacher_reuses_float_canvas(seg, monkeypatch):
+    r = SegmentRefs(seg)
+    canvas = np.zeros(r.shape, np.float32)
+    canvas[0, 0] = np.nan
+    monkeypatch.setattr(r, "_to_canvas", lambda *args: canvas)
+    out = r.teacher()
+    assert np.shares_memory(out, canvas)
+    out[0, 0] = 1
+    assert np.isnan(r.teacher()[0, 0])  # warm reads use the saved map
+
+
+def test_teacher_casts_resized_coarse_map(seg):
+    r = SegmentRefs(seg)
+    r.meta["teachers"]["canon"]["volume"] = r.meta["coarse_volume"]
+    out = r.teacher()  # coarse volume, but the image still needs resizing
+    assert out.shape == r.shape and out.dtype == np.float32
+    assert out.max() == 255
+    np.testing.assert_array_equal(r.teacher(), out)
+
+
 def _centroid(img):
     v = np.nan_to_num(img).astype(np.float64)
     ys, xs = np.indices(v.shape)

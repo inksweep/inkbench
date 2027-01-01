@@ -89,7 +89,7 @@ class SegmentRefs:
         img = read_image(self.dir / "teacher" / t["file"])
         if img.dtype == np.uint16:
             img = (img >> 8).astype(np.uint8)
-        out = self._to_canvas(img, t.get("volume"), route, "map", resizer).astype(np.float32)
+        out = self._to_canvas(img, t.get("volume"), route, "map", resizer).astype(np.float32, copy=False)
         atomic_save_npy(cache, out)
         return out
 
