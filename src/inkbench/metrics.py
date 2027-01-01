@@ -219,8 +219,18 @@ def _gauss(a: np.ndarray, sigma: float) -> np.ndarray:
 
 def highpass(img: np.ndarray, mask: np.ndarray, sigma: float = HP_SIGMA_PX) -> np.ndarray:
     """``img`` minus its mask-normalised Gaussian blur (Scheirer's hp)."""
-    w = _gauss(mask.astype(np.float32), sigma)
-    return img - _gauss(img * mask, sigma) / np.maximum(w, 1e-3)
+    from scipy.ndimage import gaussian_filter
+
+    # Both filter inputs are private, even when the caller passes read-only views.
+    w = mask.astype(np.float32)
+    gaussian_filter(w, sigma, output=w)
+    np.maximum(w, 1e-3, out=w)
+    blur = img * mask
+    gaussian_filter(blur, sigma, output=blur)
+    if blur.dtype != np.float32:
+        return img - blur / w  # preserve NumPy's promotion for integer inputs
+    blur /= w
+    return np.subtract(img, blur, out=blur)
 
 
 def _r(a: np.ndarray, b: np.ndarray) -> float:
