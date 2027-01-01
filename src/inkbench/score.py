@@ -289,14 +289,16 @@ def score_hf1447(bench: Benchmark, spec) -> tuple[dict, dict]:
 
     res = {p: {"per_segment": {}, "blind_orientation": {}, "notes": []} for p in bench.protocols}
     blocks = {p: [] for p in bench.protocols}
-    for seg in bench.segs:
+
+    def score_segment(seg):
+        # Keep full-size arrays local to one segment, including when its prediction is missing.
         d = local_segment(seg)
         lab = read_image(d / "labels" / "inklabels.png")
         mask = read_image(d / "labels" / "mask.png") > 0
         inp = _input(bench, seg)
         q = _map(inp, spec)
         if q is None:
-            continue
+            return
         regions = {"hf_mask": mask}
         if "hf_mask_edge200" in bench.protocols:
             import tifffile
@@ -312,6 +314,9 @@ def score_hf1447(bench: Benchmark, spec) -> tuple[dict, dict]:
             blocks[proto].append((seg.tag, auc_blocks(q, pos, neg)))
             if qb is not None:
                 res[proto]["blind_orientation"][seg.tag] = M.auc_u8(qb[pos], qb[neg])
+
+    for seg in bench.segs:
+        score_segment(seg)
     return res, blocks
 
 

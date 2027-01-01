@@ -96,3 +96,44 @@ def test_command_line(root, capsys):
     assert "| p1447 | hf_mask * | v8in |" in capsys.readouterr().out
     with pytest.raises(SystemExit):
         cli.main(["score", "--bench", "nope"])
+
+
+@pytest.mark.parametrize("first", ["both", "reading_only", "missing"])
+def test_hf1447_releases_maps_between_segments(root, monkeypatch, first):
+    from weakref import ref
+
+    live = []
+    read, blocks = score.read_image, score.auc_blocks
+
+    def image(path):
+        if path.name == "inklabels.png":
+            assert all(r() is None for r in live)
+        a = read(path)
+        live.append(ref(a))
+        return a
+
+    def prediction(inp, spec, orientation=None):
+        if inp.key.endswith("/w058") and (first == "missing" or (first == "reading_only" and orientation)):
+            return None
+        q = read(root / "data" / inp.key / "labels" / "inklabels.png")
+        if orientation is not None:
+            q = 255 - q
+        live.append(ref(q))
+        return q
+
+    def track_blocks(q, pos, neg):
+        live.extend((ref(pos), ref(neg)))
+        return blocks(q, pos, neg)
+
+    monkeypatch.setattr(score, "read_image", image)
+    monkeypatch.setattr(score, "_map", prediction)
+    monkeypatch.setattr(score, "auc_blocks", track_blocks)
+    bench = score.BENCHMARKS["p1447"]
+    res, out = score.score_hf1447(bench, None)
+    assert all(r() is None for r in live)
+    reading = ["w060"] if first == "missing" else ["w058", "w060"]
+    blind = reading if first == "both" else ["w060"]
+    for proto in bench.protocols:
+        assert res[proto]["per_segment"] == dict.fromkeys(reading, 1.0)
+        assert res[proto]["blind_orientation"] == dict.fromkeys(blind, 0.0)
+        assert [tag for tag, _ in out[proto]] == reading
