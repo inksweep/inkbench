@@ -365,11 +365,14 @@ def score_hp(bench: Benchmark, spec) -> tuple[dict, dict]:
             continue
         valid = v & np.isfinite(t)
         key = np.nan_to_num(t) / 255.0
+        del t  # The normalized key owns its data.
         h = M.hp_score(key, q.astype(np.float32) / 255.0, valid)
         res["hp_exact"]["per_segment"][seg.tag] = h["hp_r"]
         res["hp_exact"]["null_max"][seg.tag] = h["null_max"]
         core = valid & (M._gauss(valid.astype(np.float32), 2 * M.HP_SIGMA_PX) > 0.999)
         blocks["hp_exact"].append((seg.tag, hp_blocks(h["_hp_pred"], h["_hp_key"], h["_mask"], grid_mask=core)))
+        # Drop the full-resolution maps before loading labels or starting another segment.
+        del h, key, valid, core
         if "human_near2mm_exact" in bench.protocols:
             try:
                 lab = r.labels("exact")
@@ -386,6 +389,8 @@ def score_hp(bench: Benchmark, spec) -> tuple[dict, dict]:
                 if val is not None:
                     res["human_near2mm_exact"]["per_segment"][seg.tag] = val
                     blocks["human_near2mm_exact"].append((seg.tag, auc_blocks(q, pos, neg)))
+                del hf, near, pos, neg
+            del lab
     return res, blocks
 
 
