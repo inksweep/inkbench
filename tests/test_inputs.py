@@ -33,3 +33,48 @@ def test_devices(monkeypatch):
     assert devices("0,2") == ["cuda:0", "cuda:2"]
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "5,6,7")
     assert devices() == ["cuda:0", "cuda:1", "cuda:2"]          # relative to the visible set
+
+
+def test_blank_crops_releases_buffers_between_stages(tmp_path, monkeypatch):
+    import json
+    import weakref
+
+    from inkbench import inputs
+
+    for seg in (inputs.W047, inputs.W053):
+        d = tmp_path / seg.tag
+        d.mkdir()
+        meta = {"sv_voxel_um": 9, "teachers": {"78kev": {"file": "teacher.tif"}}}
+        (d / "segment.json").write_text(json.dumps(meta))
+
+    buffers = []
+
+    def resize(teacher, shape):
+        ref = np.full(shape, 128, np.float32)
+        buffers.extend([weakref.ref(teacher), weakref.ref(ref)])
+        return ref
+
+    def pick(valid, score):
+        assert all(buf() is None for buf in buffers)  # teacher and resized reference
+        buffers.extend([weakref.ref(valid), weakref.ref(score)])
+        return [[0, 0], [0, 4]]
+
+    class Volume:
+        shape = (16, 4, 8)
+
+        def __getitem__(self, key):
+            if key == 14:
+                return np.ones(self.shape[1:], np.uint8)
+            assert all(buf() is None for buf in buffers)  # masks and any previous crop
+            crop = np.ones((16, 4, 4), np.uint8)
+            buffers.append(weakref.ref(crop))
+            return crop
+
+    monkeypatch.setattr(inputs, "local_segment", lambda seg: tmp_path / seg.tag)
+    monkeypatch.setattr(inputs, "open_array", lambda path: Volume())
+    monkeypatch.setattr(inputs, "read_image", lambda path: np.zeros((8, 16), np.uint8))
+    monkeypatch.setattr(inputs, "area_resize_torch", resize)
+    monkeypatch.setattr(inputs, "pick_crops", pick)
+    monkeypatch.setattr(inputs, "CROP", 4)
+    records = inputs.blank_crops()
+    assert [len(rec["crops"]) for rec in records.values()] == [2, 2]

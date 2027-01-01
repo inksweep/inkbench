@@ -95,9 +95,11 @@ def blank_crops() -> dict[str, dict]:
             ref = area_resize_torch(t, (H, W))
             atomic_save_npy(d / "ref78_torch_area.npy", ref)
             score = (ref >= 128) & valid
+            del t, ref  # drop both float images before computing window sums
         else:
             score = valid
         crops = pick_crops(valid, score)
+        del valid, score
         made = []
         for y0, x0 in crops:
             p = d / "crops" / f"{y0}_{x0}.zarr"
@@ -108,6 +110,7 @@ def blank_crops() -> dict[str, dict]:
                 z = zarr.open_array(str(p), mode="w", shape=arr.shape, chunks=(arr.shape[0], 128, 128),
                                     dtype="u1", zarr_format=2, fill_value=0)
                 z[:] = arr
+                del arr  # avoid holding two full crops during the next read
                 (p / "DONE").write_text("ok")
             made.append(dict(y0=y0, x0=x0, path=str(p)))
         rec = dict(segment=d.name, crops=made, voxel_um=json.loads((d / "segment.json").read_text())["sv_voxel_um"])
