@@ -95,8 +95,9 @@ def score_map(inp: Input, spec, orientation: str, render_shape: tuple[int, int])
     import tifffile
 
     side = "reading" if orientation == inp.reading else "blind"
-    raw = tifffile.imread(_done(inp, spec.name, side)).astype(np.float32)
-    q = to_reference_u8(raw, spec.reference_storage or "u8_round")
+    # Let the quantizer cast by block and release the decoded map before resizing.
+    path = _done(inp, spec.name, side)
+    q = to_reference_u8(tifffile.imread(path), spec.reference_storage or "u8_round")
     if q.shape != tuple(render_shape):
         q = cv2.resize(q, (int(render_shape[1]), int(render_shape[0])), interpolation=cv2.INTER_LINEAR)
     return q

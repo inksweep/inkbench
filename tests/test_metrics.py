@@ -85,6 +85,19 @@ def test_reference_storage():
     assert M.to_reference_u8(p, "u8_round").tolist() == [0, 127, 128, 255, 255]
 
 
+@pytest.mark.parametrize("storage", ["u8_floor", "u8_round"])
+def test_reference_storage_large_strided_map(storage):
+    # Integer and half-integer steps, their float32 neighbours and values outside [0, 1].
+    steps = np.arange(-1, 512, dtype=np.float32) / 510
+    row = np.concatenate([np.nextafter(steps, -np.inf), steps, np.nextafter(steps, np.inf)])
+    p = np.tile(row, (701, 1))[:, ::-1]
+    p[-1] = 0.75  # distinct partial block
+    p.setflags(write=False)
+    scaled = np.clip(p, 0, 1) * np.float32(255)
+    expected = (scaled if storage == "u8_floor" else np.rint(scaled)).astype(np.uint8)
+    np.testing.assert_array_equal(M.to_reference_u8(p, storage), expected, strict=True)
+
+
 def test_tauil_auc_counts_ties_as_zero():
     pos = np.array([5, 5, 9], np.uint8)
     neg = np.array([5, 1], np.uint8)

@@ -315,5 +315,18 @@ def ir_truth_score(p: np.ndarray, ink: np.ndarray, noink: np.ndarray, valid: np.
 # ----------------------------------------------------------------------------------------------- storage helpers
 def to_reference_u8(prob: np.ndarray, storage: str = "u8_floor") -> np.ndarray:
     """The 8-bit storage of the reference pipelines: villa ``trunc(255 p)``, Hecate ``rint(255 p)``."""
-    m = np.clip(np.asarray(prob, np.float32), 0, 1) * np.float32(255)
-    return (m if storage == "u8_floor" else np.rint(m)).astype(np.uint8)
+    def quantize(block):
+        m = np.clip(np.asarray(block, np.float32), 0, 1)
+        m *= np.float32(255)
+        return (m if storage == "u8_floor" else np.rint(m)).astype(np.uint8)
+
+    # Keep float32 temporaries to about a megapixel at a time on large reader maps.
+    prob = np.asarray(prob)
+    block_pixels = 1024 ** 2
+    if prob.ndim != 2 or prob.size <= block_pixels:
+        return quantize(prob)
+    rows = max(1, block_pixels // prob.shape[1])
+    out = np.empty(prob.shape, np.uint8)
+    for start in range(0, len(prob), rows):
+        out[start:start + rows] = quantize(prob[start:start + rows])
+    return out

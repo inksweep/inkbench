@@ -19,6 +19,28 @@ H, W = 800, 700
 ENV = ("INKBENCH_DATA", "INKBENCH_RESULTS", "INKBENCH_PREDS", "INKBENCH_CKPT", "INKSWEEP_CKPT")
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_score_map_passes_decoded_pixels_to_block_quantizer(tmp_path, monkeypatch, dtype):
+    from types import SimpleNamespace
+
+    from inkbench import predict
+
+    inp = SimpleNamespace(pred_dir=tmp_path, reading="reverse")
+    spec = SimpleNamespace(name="reader", reference_storage="u8_round")
+    raw = np.array([[-1, 0.5, 1.2], [0.1, 0.3, 0.7]], dtype=dtype)
+    raw.setflags(write=False)
+    monkeypatch.setattr(tifffile, "imread", lambda path: raw)
+    quantize = predict.to_reference_u8
+
+    def check_buffer(prob, storage):
+        assert np.shares_memory(prob, raw)
+        return quantize(prob, storage)
+
+    monkeypatch.setattr(predict, "to_reference_u8", check_buffer)
+    expected = np.array([[0, 128, 255], [26, 76, 178]], np.uint8)
+    np.testing.assert_array_equal(predict.score_map(inp, spec, "reverse", raw.shape), expected, strict=True)
+
+
 @pytest.fixture
 def root(tmp_path, monkeypatch):
     monkeypatch.setenv("INKBENCH_ROOT", str(tmp_path))
