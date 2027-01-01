@@ -48,6 +48,48 @@ def test_native78_thresholds_follow_the_frozen_rule():
     assert hi == max(128, int(np.searchsorted(np.cumsum(np.bincount(dom, minlength=256)) / dom.size, 0.85)))
 
 
+def test_fp_control_only_sorts_pixels_in_qualifying_components(monkeypatch):
+    teacher = np.full((60, 160), 20, np.uint8)
+    valid = np.ones_like(teacher, bool)
+    for x in (5, 55, 105):
+        teacher[5:45, x:x + 40] = 255
+    valid[5, 5:8] = False    # exactly 1597
+    valid[5, 55:59] = False  # 1596, excluded between two qualifying labels
+    pred = np.random.default_rng(4).random(teacher.shape)[:, ::-1]
+    left = pred[5:45, 5:45].ravel()[3:].astype(np.float32)
+    right = pred[5:45, 105:145].ravel().astype(np.float32)
+    peaks = [np.percentile(a, 90) for a in (left, right)]
+    theta = float(np.percentile(peaks, 100 * (1 - 0.80)))
+    blank = np.array([[theta, theta - 0.1, theta + 0.1, 1.]])
+    blank_valid = np.array([[True, True, True, False]])
+
+    argsort = np.argsort
+
+    def bounded_sort(a, **kwargs):
+        assert a.size <= left.size + right.size
+        return argsort(a, **kwargs)
+
+    monkeypatch.setattr(np, "argsort", bounded_sort)
+    assert M.nieuwlaar_fp_control(teacher, valid, pred, blank_valid, blank) == dict(
+        theta_star=theta, component_recall=0.5, n_components=2, blank_flagged_valid_frac=2 / 3)
+
+
+def test_fp_control_single_component_and_below_minimum(monkeypatch):
+    teacher = np.full((40, 40), 255, np.uint8)
+    valid = np.ones_like(teacher, bool)
+    pred = np.random.default_rng(5).random(teacher.shape, dtype=np.float32)
+    original = pred.copy()
+    theta = float(np.percentile(pred, 90))
+    monkeypatch.setattr(np, "argsort", lambda *a, **kw: pytest.fail("no labels to reorder"))
+    assert M.nieuwlaar_fp_control(teacher, valid, pred, valid, pred) == dict(
+        theta_star=theta, component_recall=1., n_components=1, blank_flagged_valid_frac=(pred >= theta).mean())
+    np.testing.assert_array_equal(pred, original)
+    valid[0, :4] = False
+    result = M.nieuwlaar_fp_control(teacher, valid, pred, valid, pred)
+    assert result["n_components"] == 0
+    assert all(np.isnan(result[k]) for k in ("theta_star", "component_recall", "blank_flagged_valid_frac"))
+
+
 def test_hp_score_perfect_and_null():
     rng = np.random.default_rng(4)
     from scipy.ndimage import gaussian_filter

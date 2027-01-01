@@ -94,6 +94,19 @@ def _input(bench: Benchmark, seg) -> Input:
     raise LookupError(want)
 
 
+def _blank_teacher_u8(t: np.ndarray) -> np.ndarray:
+    """Round in row blocks. The blank control casts to bytes without the native78 clipping step."""
+    block_pixels = 1 << 20
+    if t.ndim != 2 or t.size <= block_pixels:
+        return np.rint(np.nan_to_num(t)).astype(np.uint8)
+    out = np.empty(t.shape, np.uint8)
+    rows = max(1, block_pixels // t.shape[1])
+    for start in range(0, len(t), rows):
+        block = t[start:start + rows]
+        out[start:start + rows] = np.rint(np.nan_to_num(block)).astype(np.uint8)
+    return out
+
+
 # ----------------------------------------------------------------------------------------------- per kind
 def score_human_map(bench: Benchmark, spec) -> tuple[dict, dict]:
     from .refs import SegmentRefs
@@ -248,9 +261,9 @@ def score_blank(bench: Benchmark, spec) -> tuple[dict, dict]:
             i47, i53 = _input(bench, W047), _input(bench, W053)
             q47, q53 = _map(i47, spec), _map(i53, spec)
             if q47 is not None and q53 is not None:
-                t = np.rint(np.nan_to_num(r47.teacher("78kev", "compat"))).astype(np.uint8)
-                fp = M.nieuwlaar_fp_control(t, r47.valid_max, _nieuwlaar_scores(q47, spec)[0], r53.valid_max,
-                                            _nieuwlaar_scores(q53, spec)[0])
+                t = _blank_teacher_u8(r47.teacher("78kev", "compat"))
+                lut = _nieuwlaar_scores(np.arange(256, dtype=np.uint8), spec)[0]
+                fp = M.nieuwlaar_fp_control(t, r47.valid_max, q47, r53.valid_max, q53, score_lut=lut)
                 res["fa80_nieuwlaar"]["per_segment"]["w053"] = fp["blank_flagged_valid_frac"]
                 res["fa80_nieuwlaar"]["detail"] = fp
         except (LookupError, ValueError, FileNotFoundError) as e:

@@ -165,27 +165,136 @@ def nieuwlaar_pred(u8: np.ndarray) -> np.ndarray:
     return np.clip((np.asarray(u8, np.float32) - 64.0) / 128.0, 0.0, 1.0)
 
 
-def nieuwlaar_fp_control(ink_teacher_u8: np.ndarray, ink_valid: np.ndarray, ink_pred: np.ndarray,
-                         blank_valid: np.ndarray, blank_pred: np.ndarray) -> dict:
-    """theta* recalls 80 % of the teacher's ink components (>= 1597 px; recalled when >= 10 % of px >= theta) on the
-    ink segment; returns the share of the blank segment's valid area >= theta*."""
+def _component_byte_histograms(labels: np.ndarray, pred: np.ndarray, keep: np.ndarray, counts: np.ndarray,
+                               block: int) -> Optional[np.ndarray]:
+    """Count prediction bytes per kept component, or fall back to sorting if the tables are too large."""
+    # Bound the two count tables and any lookup by one block and the sort index they replace.
+    limit = min(block, counts.sum())
+    rows = keep.size
+    offsets = None
+    if 2 * rows * 256 > limit:
+        # Many tiny components: share row zero between background and all rejected labels.
+        rows = counts.size + 1
+        if keep.size + 2 * rows * 256 > limit:
+            return None
+        offsets = np.zeros(keep.size, dtype=np.intp)
+        offsets[keep] = np.arange(256, rows * 256, 256, dtype=np.intp)
+
+    hist = np.zeros(rows * 256, dtype=np.intp)
+    for start in range(0, labels.size, block):
+        lab = labels[start:start + block]
+        keys = np.multiply(lab, 256, dtype=np.intp) if offsets is None else offsets[lab]
+        keys += pred[start:start + block]
+        hist += np.bincount(keys, minlength=hist.size)
+        del keys
+    hist = hist.reshape(rows, 256)
+    return hist[keep] if offsets is None else hist[1:]
+
+
+def _blank_flagged_fraction(pred: np.ndarray, valid: np.ndarray, theta: float, score_lut: Optional[np.ndarray]) -> float:
+    pred = np.asarray(pred)
+    block = 1 << 18
+    if not (score_lut is not None and np.shape(score_lut) == (256,) and pred.dtype == np.uint8
+            and pred.ndim == 2 and 0 < pred.shape[1] <= block and isinstance(valid, np.ndarray)
+            and valid.dtype == bool and valid.shape == pred.shape):
+        blank = pred[valid]
+        flagged = blank >= theta if score_lut is None else (score_lut >= theta)[blank]
+        return float(flagged.mean())
+
     import cv2
 
-    ink, _, _, _ = native78_classes(ink_teacher_u8, ink_valid)
-    n_lab, cc = cv2.connectedComponents(ink.astype(np.uint8), connectivity=8)
-    sizes = np.bincount(cc.ravel())
-    keep = [i for i in range(1, n_lab) if sizes[i] >= NATIVE_FP_COMP_MIN_PX]
-    if not keep:
+    # Blocks have unequal valid areas, so accumulate pixel counts before dividing.
+    flags = (score_lut >= theta).astype(np.uint8)
+    rows = block // pred.shape[1]
+    hits = total = 0
+    for start in range(0, len(pred), rows):
+        # OpenCV cannot represent every NumPy stride (e.g. broadcast columns).
+        mask = np.ascontiguousarray(valid[start:start + rows])
+        count = cv2.countNonZero(mask.view(np.uint8))
+        if not count:
+            continue
+        total += count
+        values = pred[start:start + rows]
+        if count * 256 < mask.size:  # Avoid mapping a whole block for a handful of valid pixels.
+            hits += cv2.countNonZero(cv2.LUT(values[mask], flags))
+        else:
+            flagged = cv2.LUT(np.ascontiguousarray(values), flags).view(bool)
+            flagged &= mask
+            hits += cv2.countNonZero(flagged.view(np.uint8))
+    return hits / total if total else float("nan")
+
+
+def nieuwlaar_fp_control(ink_teacher_u8: np.ndarray, ink_valid: np.ndarray, ink_pred: np.ndarray,
+                         blank_valid: np.ndarray, blank_pred: np.ndarray, *,
+                         score_lut: Optional[np.ndarray] = None) -> dict:
+    """theta* recalls 80 % of the teacher's ink components (>= 1597 px; recalled when >= 10 % of px >= theta) on the
+    ink segment; returns the share of the blank segment's valid area >= theta*.
+    With score_lut, both predictions are uint8 indices into the same table of calibrated probabilities."""
+    import cv2
+
+    # hi >= 128 already excludes zero. Only the high class is needed here.
+    _, hi = native78_thresholds(ink_teacher_u8, ink_valid)
+    ink = (ink_teacher_u8 >= hi) & ink_valid
+    # OpenCV accepts the Boolean mask's bytes directly (any nonzero value is foreground).
+    ink = ink.view(np.uint8) if ink.dtype == bool else ink.astype(np.uint8)
+    n_lab, labels = cv2.connectedComponents(ink, connectivity=8)
+    del ink
+    labels = labels.ravel()
+    block = max(1 << 20, n_lab)
+    # OpenCV includes the background. With only one foreground label, every nonzero pixel belongs to it.
+    if n_lab == 1:
+        sizes = np.array([labels.size])
+    elif n_lab == 2:
+        count = np.count_nonzero(labels)
+        sizes = np.array([labels.size - count, count])
+    else:
+        # bincount widens int32 labels to native integers. Bound that copy, keeping each
+        # block at least as large as the histogram so summing the blocks stays linear.
+        sizes = np.bincount(labels[:block], minlength=n_lab)
+        for start in range(block, labels.size, block):
+            sizes += np.bincount(labels[start:start + block], minlength=n_lab)
+    keep = sizes >= NATIVE_FP_COMP_MIN_PX
+    keep[0] = False  # background
+    counts = sizes[keep]
+    if not counts.size:
         return dict(theta_star=float("nan"), component_recall=float("nan"), n_components=0,
                     blank_flagged_valid_frac=float("nan"))
-    order = np.argsort(cc.ravel(), kind="stable")
-    starts = np.searchsorted(cc.ravel()[order], np.arange(n_lab + 1))
-    flat = np.asarray(ink_pred, np.float32).ravel()
-    comp = np.array([np.percentile(flat[order[starts[i]:starts[i + 1]]], 100 * (1 - NATIVE_FP_RECALL_FRAC))
-                     for i in keep])
+
+    pred = np.asarray(ink_pred, dtype=np.float32 if score_lut is None else None).ravel()
+    hist = None
+    byte_scores = (score_lut is not None and np.shape(score_lut) == (256,)
+                   and pred.dtype == np.uint8 and pred.size == labels.size)
+    if byte_scores and counts.size > 1:
+        hist = _component_byte_histograms(labels, pred, keep, counts, block)
+    if hist is not None:
+        del pred, labels
+        lut = np.asarray(score_lut, np.float32)
+        # Expand one component at a time so NumPy still interpolates calibrated scores.
+        groups = (np.repeat(lut, row) for row in hist)
+    else:
+        # Group only qualifying pixels in label order. Boolean indexing gives us a private copy to partition.
+        # With one qualifying label, compare directly instead of looking up every pixel.
+        mask = labels == int(keep.argmax()) if counts.size == 1 else keep[labels]
+        scores = pred[mask]
+        del pred
+        if counts.size > 1:
+            labels = labels[mask]  # release the full label map before sorting
+            scores = scores[np.argsort(labels, kind="stable")]
+        del labels, mask
+        if score_lut is not None:
+            # Keep byte scores through the sort, then calibrate before percentile interpolation.
+            lut = np.asarray(score_lut, np.float32)
+            # OpenCV can map the selected bytes directly. Its flat input length must fit a signed int.
+            if byte_scores and counts.size == 1 and scores.size < 1 << 31:
+                scores = cv2.LUT(scores, lut).ravel()
+            else:
+                scores = lut[scores]
+        groups = np.split(scores, np.cumsum(counts[:-1]))
+    comp = np.array([np.percentile(group, 100 * (1 - NATIVE_FP_RECALL_FRAC), overwrite_input=True)
+                     for group in groups])
     theta = float(np.percentile(comp, 100 * (1 - NATIVE_FP_TEACHER_RECALL)))
-    return dict(theta_star=theta, component_recall=float((comp >= theta).mean()), n_components=len(keep),
-                blank_flagged_valid_frac=float((np.asarray(blank_pred)[blank_valid] >= theta).mean()))
+    return dict(theta_star=theta, component_recall=float((comp >= theta).mean()), n_components=counts.size,
+                blank_flagged_valid_frac=_blank_flagged_fraction(blank_pred, blank_valid, theta, score_lut))
 
 
 def misregistration_auc(score: np.ndarray, ink: np.ndarray, noink: np.ndarray, valid: np.ndarray,
