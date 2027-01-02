@@ -226,7 +226,54 @@ def highpass(img: np.ndarray, mask: np.ndarray, sigma: float = HP_SIGMA_PX) -> n
 def _r(a: np.ndarray, b: np.ndarray) -> float:
     if a.size < 1000:
         return float("nan")
-    return float(np.corrcoef(a, b)[0, 1])
+    # Match corrcoef's reduction order without casting both vectors to float64
+    # separately and then copying them again into the two-row covariance input.
+    return _pair_r(np.stack((a, b), dtype=np.float64))
+
+
+def _pair_r(pair: np.ndarray) -> float:
+    """Center a private float64 pair in place and reduce the full rows."""
+    pair -= pair.mean(axis=1, keepdims=True)
+    cov = np.dot(pair, pair.T)
+    cov *= 1.0 / (pair[0].size - 1)
+    sa, sb = np.sqrt(cov.diagonal())
+    if sa == 0 or sb == 0:
+        return float("nan")
+    return float(np.clip(cov[0, 1] / sa / sb, -1, 1))
+
+
+def _masked_r(a: np.ndarray, b: np.ndarray, mask: np.ndarray, shift: int = 0) -> float:
+    """Like _r(a[mask], np.roll(b, shift, axis=0)[mask]) without rolling the image."""
+    if mask.dtype != bool or mask.ndim != 2 or a.shape != mask.shape or b.shape != mask.shape:
+        return _r(a[mask], (np.roll(b, shift, axis=0) if shift else b)[mask])
+
+    n = np.count_nonzero(mask)
+    if n < 1000:
+        return float("nan")
+    pair = np.empty((2, n), dtype=np.float64)
+    # Split at the wrap so both inputs are views. Fill in Boolean indexing order
+    # and limit the temporary gathers on partially selected rows.
+    height = len(mask)
+    split = shift % height
+    pos = 0
+    for lo, hi, offset in ((0, split, height - split), (split, height, -split)):
+        for start in range(lo, hi, 128):
+            stop = min(start + 128, hi)
+            keep = mask[start:stop]
+            count = np.count_nonzero(keep)
+            if not count:
+                continue
+            x, y = a[start:stop], b[start + offset:stop + offset]
+            out = pair[:, pos:pos + count]
+            if count == keep.size:
+                out = out.reshape(2, *keep.shape)
+                out[0] = x
+                out[1] = y
+            else:
+                out[0] = x[keep]
+                out[1] = y[keep]
+            pos += count
+    return _pair_r(pair)
 
 
 def hp_score(key: np.ndarray, pred: np.ndarray, valid: np.ndarray, sigma: float = HP_SIGMA_PX) -> dict:
@@ -238,12 +285,12 @@ def hp_score(key: np.ndarray, pred: np.ndarray, valid: np.ndarray, sigma: float 
     core = valid & (_gauss(valid.astype(np.float32), 2 * sigma) > 0.999)
     m = core & (pred > 0)
     ph = highpass(pred, m, sigma)
-    res = dict(hp_r=_r(ph[m], kh[m]), inked_hp_r=_r(ph[m & inked], kh[m & inked]), raw_r=_r(pred[m], key[m]),
-               px=int(m.sum()))
+    res = dict(hp_r=_masked_r(ph, kh, m), inked_hp_r=_masked_r(ph, kh, m & inked),
+               raw_r=_masked_r(pred, key, m), px=int(m.sum()))
     nulls = []
     for s in (150, 300, -300):
         mm = m & np.roll(m, s, 0)
-        nulls.append(abs(_r(ph[mm], np.roll(kh, s, 0)[mm])))
+        nulls.append(abs(_masked_r(ph, kh, mm, s)))
     res["null_max"] = float(np.nanmax(nulls)) if np.isfinite(nulls).any() else float("nan")
     res["_hp_pred"], res["_hp_key"], res["_mask"] = ph, kh, m           # for the block bootstrap (dropped on save)
     return res

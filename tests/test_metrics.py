@@ -39,6 +39,56 @@ def test_percentile_and_fa_from_hists_match_numpy():
     assert M.fa_from_hists(M.hist256(pos), M.hist256(blank)) == pytest.approx(fa)
 
 
+def test_hp_correlation_matches_numpy_on_strided_inputs():
+    rng = np.random.default_rng(18)
+    a = rng.random(2000, dtype=np.float32)[::-2]
+    b = rng.random(2000, dtype=np.float32)[::2]
+    a.flags.writeable = b.flags.writeable = False
+    assert np.isnan(M._r(a[:-1], b[:-1]))
+    for y in (b, a, -a, 0.5 + b * 1e-6):
+        assert M._r(a, y) == pytest.approx(np.corrcoef(a, y)[0, 1], rel=0, abs=2e-14)
+    assert np.isnan(M._r(a, np.ones_like(b)))
+    assert np.isnan(M._r(np.full_like(a, np.nan), b))
+
+
+def test_masked_r_matches_gathered_vectors():
+    rng = np.random.default_rng(20)
+    a = rng.random((379, 31), dtype=np.float32)[::-1]
+    b = rng.random((31, 379), dtype=np.float32).T
+    a.flags.writeable = b.flags.writeable = False
+    mask = np.ones_like(a, bool)
+    mask[128:256] = False
+    mask[256:] = a[256:] > 0.4
+    for shift in (0, 150, 300, -300):
+        overlap = mask & np.roll(mask, shift, axis=0)
+        expected = M._r(a[overlap], np.roll(b, shift, axis=0)[overlap])
+        assert M._masked_r(a, b, overlap, shift) == expected
+
+    # Shorter than a shift, with exactly the minimum number of pairs.
+    mask = np.ones((40, 25), bool)
+    x, y = a[:40, :25], b[:40, :25]
+    assert M._masked_r(x, y, mask, -300) == M._r(x[mask], np.roll(y, -300, axis=0)[mask])
+    mask[0, 0] = False
+    assert np.isnan(M._masked_r(x, y, mask))
+    assert np.isnan(M._masked_r(x[:0], y[:0], mask[:0], 150))
+
+
+def test_hp_score_masked_shift_controls():
+    rng = np.random.default_rng(19)
+    key = rng.random((720, 160), dtype=np.float32)
+    pred = np.roll(key, 150, axis=0)
+    pred[300:360] = 0
+    valid = np.ones_like(key, bool)
+    valid[90:140, :50] = False
+    result = M.hp_score(key, pred, valid)
+    ph, kh, mask = result["_hp_pred"], result["_hp_key"], result["_mask"]
+    nulls = []
+    for shift in (150, 300, -300):
+        overlap = mask & np.roll(mask, shift, axis=0)
+        nulls.append(abs(np.corrcoef(ph[overlap], np.roll(kh, shift, axis=0)[overlap])[0, 1]))
+    assert result["null_max"] == pytest.approx(max(nulls), rel=0, abs=2e-14)
+
+
 def test_native78_thresholds_follow_the_frozen_rule():
     t = np.repeat(np.arange(256, dtype=np.uint8), 100).reshape(256, 100)
     valid = np.ones_like(t, bool)
