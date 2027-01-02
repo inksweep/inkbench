@@ -96,3 +96,36 @@ def test_command_line(root, capsys):
     assert "| p1447 | hf_mask * | v8in |" in capsys.readouterr().out
     with pytest.raises(SystemExit):
         cli.main(["score", "--bench", "nope"])
+
+
+@pytest.mark.parametrize("first", ["complete", "missing", "empty"])
+def test_ensemble_releases_maps_before_next_orientation(tmp_path, monkeypatch, first):
+    import weakref
+    from types import SimpleNamespace
+
+    inp = SimpleNamespace(pred_dir=tmp_path, reading="front", orientations=("front", "back"))
+    monkeypatch.setattr(ensemble, "inputs_for", lambda *a, **kw: [inp])
+    monkeypatch.setattr(score, "reader_spec", lambda name: name)
+    previous = []
+
+    def load(inp, member, orientation):
+        if orientation == "back":
+            assert all(ref() is None for ref in previous)
+            return np.ones((40, 40), np.uint8)
+        if first == "missing" and member == "b":
+            return None
+        pixels = np.full((40, 40), int(first != "empty"), np.uint8)
+        previous.append(weakref.ref(pixels))
+        return pixels
+
+    write = tifffile.imwrite
+
+    def save(path, pixels):
+        if path.parent.name == "reading":
+            previous.append(weakref.ref(pixels))
+        write(path, pixels)
+
+    monkeypatch.setattr(score, "_map", load)
+    monkeypatch.setattr(tifffile, "imwrite", save)
+    made = 2 if first == "complete" else 1
+    assert ensemble.build("pair", ["a", "b"]) == {"maps": made, "skipped": 2 - made}
